@@ -28,6 +28,7 @@
 
 #include <FC_Common.h>
 #include <FC_Madgwick.h>
+#include <FC_Sen0694Fast.h>
 
 using namespace fc;
 
@@ -64,6 +65,7 @@ constexpr float BATTERY_SCALE_MAX = 1.15f;
 // =====================================================================
 DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IMU_I2C_ADDRESS);
 DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
+Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);  // menu 11 only
 
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 
@@ -1108,6 +1110,153 @@ void gyroAxisMapping() {
 }
 
 // =====================================================================
+// 11. IMU READ SPEED TEST (diagnostic, nothing is saved)
+// =====================================================================
+struct SpeedResult {
+  uint32_t waitUs;
+  float readsPerS, freshPerS, failPct;
+  uint32_t bad;
+  float accelMean, accelStd, gyroStd, magMean;
+};
+
+SpeedResult runSpeedStep(uint32_t waitUs, uint32_t ms) {
+  fastImu.setWaitUs(waitUs);
+  SpeedResult r = {waitUs, 0, 0, 0, 0, 0, 0, 0, 0};
+  Welford3 g;
+  g.reset();
+  double aSum = 0, aSq = 0, mSum = 0;
+  uint32_t attempts = 0, ok = 0, fresh = 0;
+  float prev[6] = {NAN, NAN, NAN, NAN, NAN, NAN};
+  const uint32_t start = millis();
+  while (millis() - start < ms) {
+    float a[3], gv[3], m[3];
+    attempts++;
+    if (!fastImu.read(a, gv, m)) continue;
+    ok++;
+    const float cur[6] = {a[0], a[1], a[2], gv[0], gv[1], gv[2]};
+    bool same = true;
+    for (int i = 0; i < 6; i++) {
+      if (cur[i] != prev[i]) same = false;
+      prev[i] = cur[i];
+    }
+    if (!same) fresh++;
+    const float an = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const float gmax = fmaxf(fabsf(gv[0]), fmaxf(fabsf(gv[1]), fabsf(gv[2])));
+    if (an < 0.8f || an > 1.2f || gmax > 30.0f || mn < 5.0f || mn > 300.0f) r.bad++;
+    aSum += an;
+    aSq += (double)an * an;
+    mSum += mn;
+    g.add(gv);
+  }
+  const float sec = ms / 1000.0f;
+  r.readsPerS = ok / sec;
+  r.freshPerS = fresh / sec;
+  r.failPct = attempts ? 100.0f * (attempts - ok) / attempts : 100.0f;
+  if (ok) {
+    r.accelMean = aSum / ok;
+    r.accelStd = sqrt(fmax(0.0, aSq / ok - (aSum / ok) * (aSum / ok)));
+    r.magMean = mSum / ok;
+    r.gyroStd = g.maxStd();
+  }
+  return r;
+}
+
+void imuSpeedTest() {
+  if (!requireImu()) return;
+  Serial.println(F("\n[11] IMU READ SPEED TEST"));
+  Serial.println(F("The module needs a wait between the register request and the read; the DFRobot"));
+  Serial.println(F("library uses 10 ms. This tries shorter waits with ONE 24-byte read for accel+gyro+mag"));
+  Serial.println(F("and checks the data stays valid and fresh. Put the quad on the table, hands off,"));
+  Serial.println(F("for ~25 s. Press Enter (q = cancel)."));
+  oledShow("IMU speed test", "hands off ~25 s", "Enter");
+  if (!waitForEnter()) return;
+  delay(500);
+  fastImu.setRanges(8.0f, 2000.0f);
+
+  // 1) The single burst read must match the library's two separate reads.
+  float la[3], lg[3], lm[3], fa[3], fg[3], fm[3];
+  fastImu.setWaitUs(10000);
+  if (!readImuRaw(la, lg, lm) || !fastImu.read(fa, fg, fm)) {
+    fail("IMU read error");
+    return;
+  }
+  Serial.printf("Library read : A %+.3f %+.3f %+.3f  M %+.1f %+.1f %+.1f\n", la[0], la[1], la[2], lm[0], lm[1], lm[2]);
+  Serial.printf("Burst read   : A %+.3f %+.3f %+.3f  M %+.1f %+.1f %+.1f\n", fa[0], fa[1], fa[2], fm[0], fm[1], fm[2]);
+  bool match = true;
+  for (int i = 0; i < 3; i++) {
+    if (fabsf(la[i] - fa[i]) > 0.05f || fabsf(lm[i] - fm[i]) > 3.0f) match = false;
+  }
+  if (!match) {
+    fail("Burst read doesn't match library");
+    Serial.println(F("The module doesn't support reading accel+gyro+mag in one transaction. Keep the library reads."));
+    return;
+  }
+  Serial.println(F("Burst read matches the library."));
+
+  // 2) Sweep the wait.
+  const uint32_t waits[] = {10000, 7000, 5000, 3000, 2000, 1000, 500, 200, 0};
+  const int nWaits = sizeof(waits) / sizeof(waits[0]);
+  SpeedResult res[nWaits];
+  Serial.println(F("\n wait_us  reads/s  fresh/s  fail%   bad   |a| mean   |a| std  gyro std   |m| mean"));
+  setRGB(false, false, true);
+  for (int k = 0; k < nWaits; k++) {
+    char l2[22];
+    snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)waits[k]);
+    oledShow("IMU speed test", l2, "hands off");
+    res[k] = runSpeedStep(waits[k], 2500);
+    const SpeedResult& r = res[k];
+    Serial.printf("%8lu %8.0f %8.0f %6.1f %5lu %10.4f %9.4f %9.3f %10.1f\n", (unsigned long)r.waitUs, r.readsPerS,
+                  r.freshPerS, r.failPct, (unsigned long)r.bad, r.accelMean, r.accelStd, r.gyroStd, r.magMean);
+  }
+  setRGB(false, false, false);
+  fastImu.setWaitUs(10000);
+
+  // 3) A wait is good if its data matches the 10 ms baseline AND is really new:
+  //    frozen data (zero noise) or fewer fresh samples than the baseline is stale.
+  const SpeedResult& base = res[0];
+  bool good[nWaits];
+  good[0] = true;
+  for (int k = 1; k < nWaits; k++) {
+    const SpeedResult& r = res[k];
+    good[k] = r.failPct == 0.0f && r.bad == 0 &&
+              fabsf(r.accelMean - base.accelMean) < 0.01f &&
+              r.accelStd < 2.0f * base.accelStd + 0.002f &&
+              r.gyroStd < 2.0f * base.gyroStd + 0.05f &&
+              r.gyroStd > 0.3f * base.gyroStd &&          // not frozen
+              r.freshPerS >= 0.9f * base.freshPerS &&     // not repeating old samples
+              fabsf(r.magMean - base.magMean) < 0.05f * base.magMean;
+    if (!good[k]) {
+      for (int j = k + 1; j < nWaits; j++) good[j] = false;  // stop at the first wait that misbehaves
+      break;
+    }
+  }
+  // Among the good waits, take the longest one that still gives >= 95% of the best
+  // fresh rate: shorter waits that only re-read the same sample just load the bus.
+  float bestFresh = 0;
+  for (int k = 0; k < nWaits; k++) {
+    if (good[k] && res[k].freshPerS > bestFresh) bestFresh = res[k].freshPerS;
+  }
+  int pick = 0;
+  for (int k = 0; k < nWaits; k++) {
+    if (good[k] && res[k].freshPerS >= 0.95f * bestFresh) {
+      pick = k;
+      break;
+    }
+  }
+  Serial.println();
+  Serial.println(F("'fresh/s' counts samples that differ from the previous one; repeats mean the module"));
+  Serial.println(F("returned the same data again, so reads/s above fresh/s adds nothing."));
+  Serial.printf(">> Recommended: constexpr uint32_t IMU_READ_WAIT_US = %lu;  (~%.0f fresh samples/s vs %.0f at 10 ms)\n",
+                (unsigned long)res[pick].waitUs, res[pick].freshPerS, base.freshPerS);
+  Serial.println(F("   Set it in FC_SensorTest.ino. If any row above shows fail% or bad > 0 at that wait, use a longer one."));
+  char l2[22];
+  snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)res[pick].waitUs);
+  oledShow("Speed test done", l2, "see Serial");
+  setRGB(false, true, false);
+}
+
+// =====================================================================
 // MENU
 // =====================================================================
 void printMenu() {
@@ -1123,6 +1272,7 @@ void printMenu() {
   Serial.println(F(" 8  Erase calibration"));
   Serial.println(F(" 9  Gyro scale check (diagnostic)"));
   Serial.println(F("10  Gyro axis mapping (diagnostic)"));
+  Serial.println(F("11  IMU read speed test (diagnostic)"));
   Serial.println(F(" Recommended order: 2, 3, 1, 4, 5, then 6 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
@@ -1209,6 +1359,11 @@ void loop() {
 
   if (strcmp(buf, "10") == 0) {
     gyroAxisMapping();
+    printMenu();
+    return;
+  }
+  if (strcmp(buf, "11") == 0) {
+    imuSpeedTest();
     printMenu();
     return;
   }

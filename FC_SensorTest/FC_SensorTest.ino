@@ -34,6 +34,8 @@
 
 #include <FC_Common.h>
 #include <FC_Madgwick.h>
+#include <FC_Sen0694Fast.h>
+#include <FC_AltEstimator.h>
 
 using namespace fc;
 
@@ -73,13 +75,15 @@ constexpr float    ACCEL_STILL_STD_G  = 0.02f;
 // Barometer
 constexpr int      BARO_WARMUP_SAMPLES       = 20;
 constexpr int      BARO_CAL_SAMPLES          = 25;
-constexpr float    ALTITUDE_EMA_ALPHA        = 0.15f;
-constexpr bool     BARO_BENCH_DRIFT_TRACKING = true;   // hides slow real height changes < 0.5 m. Bench only.
-constexpr float    REF_TRACK_ALPHA           = 0.002f;
+constexpr float    ALT_TIME_CONSTANT_S       = 2.0f;   // baro/accel crossover, see FC_AltEstimator.h
+constexpr float    BARO_DISPLAY_ALPHA        = 0.15f;  // baro-only smoothing, printed for comparison
 
 // Scheduling
-constexpr uint32_t IMU_PERIOD_US     = 1000;   // asks for 1 kHz; the library delivers ~80-90 Hz (see readImu6)
-constexpr uint8_t  MAG_EVERY_N       = 5;      // full 9-DOF read on every 5th sample (mag ~16 Hz)
+// Wait between sending the register address and reading the data. The module's
+// firmware needs time to fetch it; 10000 us is the DFRobot library's value.
+// Run FC_Calibration menu 11 to find the smallest value that still gives valid,
+// fresh data on your module. The wait does not block the loop.
+constexpr uint32_t IMU_READ_WAIT_US  = 10000;
 constexpr uint32_t DSHOT_PERIOD_US   = 1000;
 constexpr uint32_t BATTERY_PERIOD_MS = 100;
 constexpr uint32_t BARO_PERIOD_MS    = 20;
@@ -102,6 +106,8 @@ DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
 // clkDuring / clkAfter both 400 kHz on Wire2
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 Adafruit_DPS310 dps;
+Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);
+AltEstimator altEst(ALT_TIME_CONSTANT_S);
 
 CalibrationData  calData;
 CalLoadResult    calLoad = CalLoadResult::EMPTY;
@@ -124,7 +130,8 @@ struct ImuState {
   float roll = 0, pitch = 0, heading = 0;
 
   uint32_t lastTickUs = 0;
-  uint32_t readUs = 0, readUsMaxWindow = 0, readUsMax = 0;
+  uint32_t readUs = 0, readUsMaxWindow = 0, readUsMax = 0;  // I2C transfer time (the wait is non-blocking)
+  float accZ = 0;  // vertical acceleration, m/s^2, gravity removed
   uint32_t samplesWindow = 0;
   float rateHz = 0;
   uint32_t failTotal = 0;
@@ -135,7 +142,8 @@ struct ImuState {
 struct BaroState {
   bool available = false;
   float tempC = 0, pressureHpa = 0;
-  float altitude = 0;         // filtered, m
+  float rawAltitude = 0;      // m, straight from pressure
+  float altitude = 0;         // m, baro-only smoothing (for comparison)
   float refHpa = 0;
   bool refSet = false;
   int warmup = 0;
@@ -315,6 +323,19 @@ bool initImu() {
   return true;
 }
 
+// Blocking 9-DOF read through the fast reader that keeps DShot frames going
+// during the module's wait. Finishes any read the main loop left pending.
+bool readImuKeepDshot(float a[3], float g[3], float m[3]) {
+  if (fastImu.pending()) {
+    while (!fastImu.ready()) serviceDshot();
+    float da[3], dg[3], dm[3];
+    fastImu.finish(da, dg, dm);
+  }
+  if (!fastImu.start()) return false;
+  while (!fastImu.ready()) serviceDshot();
+  return fastImu.finish(a, g, m);
+}
+
 // Blocking. Keeps DShot alive (zero throttle) while it runs so the ESCs stay armed.
 bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
   double mean[3] = {0, 0, 0}, m2[3] = {0, 0, 0};
@@ -323,13 +344,10 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
   const uint32_t start = millis();
   uint32_t lastUs = micros();
 
+  (void)lastUs;
   while (millis() - start < durationMs) {
-    serviceDshot();
-    if (micros() - lastUs < IMU_PERIOD_US) continue;
-    lastUs = micros();
-
-    float a[3], g[3];
-    if (!readImu6(a, g)) continue;
+    float a[3], g[3], m[3];
+    if (!readImuKeepDshot(a, g, m)) continue;
     n++;
     for (int i = 0; i < 3; i++) {
       const double d = g[i] - mean[i];
@@ -342,7 +360,7 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
     aM2 += d * (an - aMean);
   }
 
-  if (n < 30) return false;  // ~90 reads/s is all the library delivers
+  if (n < 30) return false;
   for (int i = 0; i < 3; i++) {
     if (sqrt(m2[i] / (n - 1)) > GYRO_STILL_STD_DPS) return false;
   }
@@ -374,26 +392,9 @@ void resetAhrs() {
   imuS.ahrsStartMs = millis();
 }
 
-void updateImu(uint32_t nowUs) {
-  static uint8_t sampleCount = 0;
-  static float lastRawMag[3] = {0, 0, 0};
-  static bool haveMag = false;
-
-  const uint32_t t0 = micros();
-  float a[3], g[3], m[3];
-  bool ok;
-  if (sampleCount % MAG_EVERY_N == 0) {
-    ok = readImuRaw(a, g, m);
-    if (ok) {
-      memcpy(lastRawMag, m, sizeof(m));
-      haveMag = true;
-    }
-  } else {
-    ok = readImu6(a, g);
-  }
-  sampleCount++;
-  memcpy(m, lastRawMag, sizeof(m));
-  imuS.readUs = micros() - t0;
+// One completed 9-DOF sample from the fast reader.
+void processImuSample(bool ok, float a[3], float g[3], float m[3], uint32_t transferUs, uint32_t nowUs) {
+  imuS.readUs = transferUs;
   if (imuS.readUs > imuS.readUsMaxWindow) imuS.readUsMaxWindow = imuS.readUs;
 
   if (!ok) {
@@ -406,21 +407,21 @@ void updateImu(uint32_t nowUs) {
 
   float dt = (nowUs - imuS.lastTickUs) * 1e-6f;
   imuS.lastTickUs = nowUs;
-  if (dt <= 0.0f || dt > 0.1f) dt = 0.012f;  // skip absurd steps after a long stall
+  if (dt <= 0.0f || dt > 0.1f) dt = IMU_READ_WAIT_US * 1e-6f;  // skip absurd steps after a long stall
 
   corr.accel(a);
   corr.gyro(g);
   corr.mag(m);
-  memcpy(imuS.accel, a, sizeof(a));
-  memcpy(imuS.gyro, g, sizeof(g));
-  memcpy(imuS.mag, m, sizeof(m));
+  memcpy(imuS.accel, a, sizeof(imuS.accel));
+  memcpy(imuS.gyro, g, sizeof(imuS.gyro));
+  memcpy(imuS.mag, m, sizeof(imuS.mag));
 
   const float gn = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
   imuS.gyroNormFilt += (dt / (0.05f + dt)) * (gn - imuS.gyroNormFilt);  // ~3 Hz low-pass, rate-independent
 
   if (millis() - imuS.ahrsStartMs > AHRS_STARTUP_MS) ahrs.setBeta(AHRS_BETA);
 
-  bool useMag = haveMag && USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
+  bool useMag = USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
   if (useMag) {
     const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     const float ref = corr.data().magFieldStrength;
@@ -437,15 +438,17 @@ void updateImu(uint32_t nowUs) {
   imuS.roll    = ahrs.rollDeg();
   imuS.pitch   = ahrs.pitchDeg();
   imuS.heading = ahrs.headingDeg();
+
+  // Vertical acceleration in the earth frame drives the altitude estimator
+  float up[3];
+  ahrs.upVector(up);
+  imuS.accZ = verticalAccel(a, up);
+  if (baro.refSet) altEst.update(imuS.accZ, dt);
 }
 
 // =====================================================================
 // BAROMETER
 // =====================================================================
-float pressureToAltitude(float p, float p0) {
-  return 44330.0f * (1.0f - powf(p / p0, 0.1903f));
-}
-
 void baroRezero() {
   baro.refSet = false;
   baro.calCount = 0;
@@ -477,18 +480,18 @@ void updateBarometer() {
       baro.refHpa = (float)(baro.calSum / baro.calCount);
       baro.refSet = true;
       baro.altitude = 0;
+      baro.rawAltitude = 0;
+      altEst.reset(0.0f);
+      altEst.setBaro(0.0f);
     }
     return;
   }
 
   // Computed from the sample we already have. (Adafruit's readAltitude()
   // would do a second SPI read to get the same number.)
-  const float rawAlt = pressureToAltitude(p, baro.refHpa);
-  baro.altitude += ALTITUDE_EMA_ALPHA * (rawAlt - baro.altitude);
-
-  if (BARO_BENCH_DRIFT_TRACKING && !motorsRunning() && fabsf(rawAlt) < 0.5f) {
-    baro.refHpa += REF_TRACK_ALPHA * (p - baro.refHpa);
-  }
+  baro.rawAltitude = pressureToAltitude(p, baro.refHpa);
+  baro.altitude += BARO_DISPLAY_ALPHA * (baro.rawAltitude - baro.altitude);
+  altEst.setBaro(baro.rawAltitude);
 }
 
 // =====================================================================
@@ -797,7 +800,7 @@ void updateOLED(uint32_t now) {
   display.setCursor(0, 9);
   if (!baro.available) snprintf(line, sizeof(line), "Baro: ERROR (SPI)");
   else if (!baro.refSet) snprintf(line, sizeof(line), "Alt: zeroing...");
-  else snprintf(line, sizeof(line), "Alt%+6.2fm P%7.1f", baro.altitude, baro.pressureHpa);
+  else snprintf(line, sizeof(line), "Alt%+6.2fm V%+5.2f", altEst.altitude(), altEst.verticalSpeed());
   display.print(line);
 
   display.setCursor(0, 18);
@@ -842,15 +845,19 @@ void printStatus() {
 
   if (baro.available) {
     Serial.printf("Baro: %.2f hPa, %.2f C", baro.pressureHpa, baro.tempC);
-    if (baro.refSet) Serial.printf(", ref %.2f hPa, alt %+.2f m\n", baro.refHpa, baro.altitude);
+    if (baro.refSet) {
+      Serial.printf(", ref %.2f hPa\n", baro.refHpa);
+      Serial.printf("Altitude: fused %+.2f m, vz %+.2f m/s | baro raw %+.2f m, baro smoothed %+.2f m | acc bias %+.3f m/s2\n",
+                    altEst.altitude(), altEst.verticalSpeed(), baro.rawAltitude, baro.altitude, altEst.accelBias());
+    }
     else Serial.println(F(", zeroing..."));
   } else {
     Serial.println(F("Baro: NOT DETECTED"));
   }
 
   if (imuS.available) {
-    Serial.printf("IMU: %.0f Hz, read %lu us (max %lu), errors %lu, mag %s\n",
-                  imuS.rateHz, (unsigned long)imuS.readUs, (unsigned long)imuS.readUsMax,
+    Serial.printf("IMU: %.0f Hz (wait %lu us), transfer %lu us (max %lu), errors %lu, mag %s\n",
+                  imuS.rateHz, (unsigned long)fastImu.waitUs(), (unsigned long)imuS.readUs, (unsigned long)imuS.readUsMax,
                   (unsigned long)imuS.failTotal, imuS.magUsed ? "used" : "not used");
     Serial.printf("Attitude R/P/Y: %+.2f / %+.2f / %.2f deg\n", imuS.roll, imuS.pitch, imuS.heading);
     Serial.printf("Accel g : %+.4f %+.4f %+.4f\n", imuS.accel[0], imuS.accel[1], imuS.accel[2]);
@@ -904,6 +911,8 @@ void setup() {
 
   // IMU
   imuS.available = initImu();
+  fastImu.setRanges(8.0f, 2000.0f);  // must match configureImu()
+  fastImu.setWaitUs(IMU_READ_WAIT_US);
   Serial.println(imuS.available ? F("SEN0694 IMU detected.") : F("SEN0694 IMU NOT detected!"));
 
   // Barometer
@@ -964,8 +973,20 @@ void loop() {
   if (loopUs > loopUsMaxWindow) loopUsMaxWindow = loopUs;
 
   // IMU + AHRS (as fast as the library allows, ~80-90 Hz)
-  if (imuS.available && nowUs - imuS.lastTickUs >= IMU_PERIOD_US) {
-    updateImu(nowUs);
+  if (imuS.available) {
+    if (!fastImu.pending()) {
+      if (!fastImu.start()) {
+        imuS.failTotal++;
+        imuS.failConsecutive++;
+      }
+    } else if (fastImu.ready()) {
+      float a[3], g[3], m[3];
+      const uint32_t t0 = micros();
+      const bool ok = fastImu.finish(a, g, m);
+      const uint32_t t1 = micros();
+      processImuSample(ok, a, g, m, t1 - t0, t1);
+      fastImu.start();  // next read's wait overlaps the rest of the loop
+    }
   }
 
   handleSerial(now);

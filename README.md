@@ -41,7 +41,7 @@ The same EEPROM record is read by both sketches through `FC_Common.h`. If you ev
 | No way to stop a test. | Any serial key stops it. It also auto-aborts on gyro >150 dps, tilt change >20°, battery <9.6 V for 500 ms, or IMU lost. |
 | Mag fused raw. An uncalibrated mag makes yaw meaningless and pulls roll/pitch too. The F330 bottom plate is the PDB, so motor current sits right under the sensor. | Mag is used only when calibrated, only when \|m\| is within 25% of the calibrated field, and not while motors spin (`USE_MAG_WHILE_MOTORS`). |
 | `dps.readAltitude()` does a second SPI read to get a pressure you already had. | Altitude computed from the sample already read. |
-| Baro reference tracking ran during motor tests too. | Only when motors are idle. It still hides slow real height changes under 0.5 m, which is fine on a bench and wrong in flight. |
+| Baro reference tracking pulled the reference toward the reading whenever altitude was within 0.5 m, hiding noise and drift near the ground (why it looked steady at level and noisy when raised). | Removed. Altitude now comes from a baro + accelerometer estimator (see "Altitude estimation" below). |
 | Battery pin used `INPUT`. Teensy 4 pins have a keeper circuit that skews high-impedance analog sources (your divider is ~8.7 kΩ). | `INPUT_DISABLE`, hardware averaging, EMA filter, calibration scale. |
 | "USB only ≈ 5 V" LED branch. With USB only the divider sees 0 V, not 5 V, because it hangs off LiPo+. It worked by accident. | Explicit "no LiPo" state below 5 V. ESC arming timer starts when the LiPo appears. |
 | DShot timing on `millis()` (±1 ms jitter). | `micros()`-based, and zero frames keep flowing during the blocking gyro cal so ESCs stay armed. Because each IMU read blocks for ~10 ms, DShot frames actually go out ~80-90 times per second, not 1 kHz. |
@@ -105,9 +105,14 @@ The module has its own microcontroller between the sensors and the bus, and the 
 | `get9dofData()` (+ mag) | 2 | ~20 ms | ~45 Hz |
 
 Raising the I2C clock to 1 MHz doesn't change this; the delay dominates. What the code does about it:
-- FC_SensorTest reads accel/gyro with `get6dofData()` and fetches the mag on every 5th sample, so it gets ~80 Hz.
-- FC_Calibration samples accel/gyro with `get6dofData()` and needs at least 30 reads per capture.
-- The loop blocks ~10 ms per IMU read, so DShot, battery, baro and serial all run at that pace too.
+- `FC_Sen0694Fast.h` reads accel, gyro **and** mag in one 24-byte transaction (registers 0x0010–0x001B are
+  contiguous), so 9-DOF costs one wait instead of two: ~96 Hz with the mag on every sample.
+- The read is split into start/finish, so FC_SensorTest's loop keeps running DShot, baro and serial during the wait.
+- The wait is `IMU_READ_WAIT_US` in FC_SensorTest (default 10000, the library's value). **FC_Calibration menu 11**
+  first checks the single read matches the library's two reads, then sweeps shorter waits with the quad still and
+  recommends the shortest one that still gives valid, *fresh* samples. Whether the module allows less than 10 ms
+  is unknown until you run it: the product page's 6400 Hz is the BMI323 chip's internal rate, not the I2C rate.
+- FC_Calibration's own steps still use the library reads (~90 Hz is plenty for calibration).
 
 That's fine for bench testing and calibration. It is **not** enough for a quadcopter attitude loop (typically 500 Hz to 8 kHz, with
 low latency). Options for the flight code, best first:
@@ -115,3 +120,30 @@ low latency). Options for the flight code, best first:
 2. Try the module's UART mode, but check that library path for delays first.
 3. Experimentally reduce that `delay(10)` in your copy of the library. It may return stale or corrupted data, because the
    delay exists for the module's firmware. Verify with the live check before trusting it.
+
+## Altitude estimation (barometer + accelerometer)
+
+How flight controllers do it: the barometer alone is noisy and lags when you filter it; the accelerometer reacts
+instantly but drifts when integrated. So they integrate the earth-frame vertical acceleration and let the baro
+correct it. INAV's `navigation_pos_estimator.c` corrects altitude, vertical speed and accelerometer bias from the
+baro error; ArduPilot's pre-EKF `AP_InertialNav` used a 3rd-order complementary filter (gains 3/τ, 3/τ², 1/τ³);
+PX4 and current ArduPilot use an EKF on the same principle.
+
+`FC_AltEstimator.h` is that 3rd-order complementary filter: states altitude, vertical speed, accel bias.
+Vertical acceleration = accel · (AHRS up vector) − 1 g. `ALT_TIME_CONSTANT_S` = 2 s by default: smaller trusts the
+baro more (noisier, less drift), larger trusts the accelerometer more (smoother, more sensitive to vibration).
+
+Simulated 1 m hand lift (baro noise ~3.5 cm, accel noise and bias at measured levels):
+
+| | Noise at rest | Worst error during lift + hold |
+|---|---|---|
+| Old baro-only smoothing | ~1 cm | 25.7 cm (lags the movement) |
+| Fused, τ = 2 s | ~0.6 cm | 2.3 cm |
+
+Real air movement (drafts, your hand, prop wash) isn't in the simulation, so expect smaller gains on hardware.
+Practical notes:
+- Leave the quad still for ~15 s after boot so the estimator learns the accelerometer bias.
+- `z` re-zeroes the baro and resets the estimator.
+- Real FCs cover the baro with open-cell foam to block prop wash and light, and keep it out of direct airflow.
+- With motors running, vibration reaches the accelerometer; if the fused altitude wanders under throttle, increase
+  the IMU's isolation (soft mount) before lowering τ.

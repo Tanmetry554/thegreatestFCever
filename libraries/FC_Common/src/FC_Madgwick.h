@@ -174,6 +174,15 @@ class Madgwick {
     integrate(qDot1, qDot2, qDot3, qDot4, dt);
   }
 
+  // Earth "up" expressed in sensor axes (unit vector). This is the same
+  // gravity-direction estimate the filter's accel correction uses, so
+  // dot(accel, up) is the vertical specific force (1 g at rest).
+  void upVector(float up[3]) const {
+    up[0] = 2.0f * (q1_ * q3_ - q0_ * q2_);
+    up[1] = 2.0f * (q0_ * q1_ + q2_ * q3_);
+    up[2] = q0_ * q0_ - q1_ * q1_ - q2_ * q2_ + q3_ * q3_;
+  }
+
   float rollDeg() const {
     return atan2f(q0_ * q1_ + q2_ * q3_, 0.5f - q1_ * q1_ - q2_ * q2_) * RAD2DEG;
   }
