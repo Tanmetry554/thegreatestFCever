@@ -420,8 +420,14 @@ void calibrateLevel() {
   const float tiltDeg = acosf(grav[2] > 1.0f ? 1.0f : grav[2]) * 57.29578f;
   Serial.printf("Gravity (unit): %+.4f %+.4f %+.4f, |a| = %.4f g, board tilt = %.2f deg\n",
                 grav[0], grav[1], grav[2], n, tiltDeg);
-  if (grav[2] <= 0.0f || tiltDeg > LEVEL_MAX_TILT_DEG) {
-    fail("Tilt > 15 deg. Board upside down/rotated?");
+  if (grav[2] <= 0.0f) {
+    Serial.println(F("Gravity points along -Z after board alignment. If the quad really is level,"));
+    Serial.println(F("flip BOARD_FLIP_180_X in FC_Common.h (true for components-up, false for components-down)."));
+    fail("Board reads upside down");
+    return;
+  }
+  if (tiltDeg > LEVEL_MAX_TILT_DEG) {
+    fail("Tilt > 15 deg. Level the quad.");
     return;
   }
 

@@ -54,7 +54,7 @@ The same EEPROM record is read by both sketches through `FC_Common.h`. If you ev
   because bias drifts with temperature. The stored value is the fallback if the quad moves during boot.
 - **Accel 6-point**: per-axis offset and scale from the +1 g/−1 g readings. Orientation is auto-detected; captures more than ~6° off-axis are rejected.
 - **Level**: stores the gravity direction with the assembled quad on a level surface and rotates all three sensors by the smallest rotation that maps it to +Z (no yaw).
-  Redo it if you remount the board or change `BOARD_YAW_DEG`.
+  Redo it if you remount the board or change `BOARD_YAW_DEG` / `BOARD_FLIP_180_X`.
 - **Mag**: least-squares axis-aligned ellipsoid fit (hard iron + diagonal soft iron) on up to 3000 samples, with coverage and fit-error checks.
   It doesn't model cross-axis soft iron or current-induced fields (that needs a "compassmot" style test with motors running).
 - **Battery**: scale = multimeter / reading. Absorbs resistor tolerance and 3.3 V rail error.
@@ -63,6 +63,11 @@ Simulation with deliberately injected sensor errors recovered: accel bias/scale 
 mag field 48.3 vs 48.0 µT, battery scale 1.031 vs 1.031. A corrupted EEPROM byte is detected by the CRC.
 
 ### Axis conventions (check with menu option 6)
+
+The SEN0694 silkscreen shows **X → toward the pin header, Y → right, Z ⊗ into the board** (away from the components).
+Lying flat components-up, the raw accel Z reads −1 g. `BOARD_FLIP_180_X = true` (default, in `FC_Common.h`) rotates 180° about X,
+(x, y, z) → (x, −y, −z), so the frame the code uses is: **X = toward the pin header, Y = left (seen from the component side), Z = up**.
+Mount the module components-up with the pin header toward the nose. If you mount it components-down, set `BOARD_FLIP_180_X = false`.
 
 Same formulas as the Arduino MadgwickAHRS library you used before:
 - The accelerometer axis pointing **up** reads **+1 g**.

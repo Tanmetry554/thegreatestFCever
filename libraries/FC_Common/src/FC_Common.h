@@ -68,6 +68,14 @@ constexpr int8_t  MAG_AXIS_SIGN[3] = {1, 1, 1};
 // (0, 90, 180, 270). If you change this you MUST redo the level calibration.
 constexpr int BOARD_YAW_DEG = 0;
 
+// The SEN0694 silkscreen shows X toward the pin header, Y to the right and
+// Z pointing INTO the board (away from the components), so lying flat
+// components-up it reads accel Z = -1 g. The rest of this code expects Z up
+// (+1 g when level). true = rotate 180 deg about X: (x, y, z) -> (x, -y, -z).
+// Set false only if you mount the module components-DOWN.
+// Changing this requires redoing the level calibration (nothing else).
+constexpr bool BOARD_FLIP_180_X = true;
+
 // =====================================================================
 // LED
 // =====================================================================
@@ -129,7 +137,7 @@ struct CalibrationData {
   float gyroBias[3];          // deg/s, raw sensor axes
   float accelBias[3];         // g, raw sensor axes
   float accelScale[3];        // unitless
-  float levelGravity[3];      // unit gravity vector measured with the quad level (after accel cal + board yaw)
+  float levelGravity[3];      // unit gravity vector measured with the quad level (after accel cal + board alignment)
   float magOffset[3];         // uT, raw mag axes (hard iron)
   float magScale[3];          // unitless, raw mag axes (diagonal soft iron)
   float magFieldStrength;     // uT, local field magnitude after calibration
@@ -278,7 +286,12 @@ inline Mat3 rotationGravityToZ(const float gIn[3]) {
   return R;
 }
 
-inline void applyBoardYaw(float v[3]) {
+// Sensor axes -> frame axes: optional 180 deg flip about X, then yaw in 90 deg steps.
+inline void applyBoardAlignment(float v[3]) {
+  if (BOARD_FLIP_180_X) {
+    v[1] = -v[1];
+    v[2] = -v[2];
+  }
   const float x = v[0], y = v[1];
   switch (BOARD_YAW_DEG) {
     case 90:  v[0] =  y; v[1] = -x; break;
@@ -297,9 +310,9 @@ inline void remapMagAxes(float v[3]) {
 
 // =====================================================================
 // SENSOR CORRECTION PIPELINE
-//   accel: raw -> (raw - bias) * scale -> board yaw -> level
-//   gyro : raw -> raw - bias           -> board yaw -> level
-//   mag  : raw -> (raw - off) * scale  -> axis map -> board yaw -> level
+//   accel: raw -> (raw - bias) * scale -> board align -> level
+//   gyro : raw -> raw - bias           -> board align -> level
+//   mag  : raw -> (raw - off) * scale  -> axis map -> board align -> level
 // =====================================================================
 class SensorCorrection {
  public:
@@ -321,7 +334,7 @@ class SensorCorrection {
     if (cal_.flags & CAL_ACCEL) {
       for (int i = 0; i < 3; i++) v[i] = (v[i] - cal_.accelBias[i]) * cal_.accelScale[i];
     }
-    applyBoardYaw(v);
+    applyBoardAlignment(v);
   }
 
   void accel(float v[3]) const {
@@ -331,7 +344,7 @@ class SensorCorrection {
 
   void gyro(float v[3]) const {
     for (int i = 0; i < 3; i++) v[i] -= gyroBias_[i];
-    applyBoardYaw(v);
+    applyBoardAlignment(v);
     mat3Apply(level_, v);
   }
 
@@ -340,7 +353,7 @@ class SensorCorrection {
       for (int i = 0; i < 3; i++) v[i] = (v[i] - cal_.magOffset[i]) * cal_.magScale[i];
     }
     remapMagAxes(v);
-    applyBoardYaw(v);
+    applyBoardAlignment(v);
     mat3Apply(level_, v);
   }
 
