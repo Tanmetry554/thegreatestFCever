@@ -762,6 +762,82 @@ void liveCheck() {
 }
 
 // =====================================================================
+// 9. GYRO SCALE CHECK (diagnostic, nothing is saved)
+// =====================================================================
+void gyroScaleCheck() {
+  if (!requireImu()) return;
+  Serial.println(F("\n[9] GYRO SCALE CHECK"));
+  Serial.println(F("Put the quad flat on the table, pushed against a straight edge (box, book, wall)."));
+  Serial.println(F("Press Enter, keep it still for 2 s, then SLOWLY turn it exactly one full turn"));
+  Serial.println(F("(360 deg) flat on the table, either direction, over ~5 s. Push it back against"));
+  Serial.println(F("the same edge and press Enter. (q = cancel)"));
+  oledShow("Gyro scale check", "Enter, still 2 s,", "turn 360 deg,", "Enter");
+  if (!waitForEnter()) return;
+
+  Serial.println(F("Keep still..."));
+  delay(500);
+  Welford3 a, g;
+  if (!sampleImu(2000, a, g)) {
+    fail("Too few IMU reads");
+    return;
+  }
+  if (a.maxStd() > STILL_ACCEL_STD_G) {
+    fail("Moved during bias measurement");
+    return;
+  }
+  float bias[3];
+  g.meanTo(bias);
+
+  Serial.println(F(">>> Now turn it one full turn, then press Enter. <<<"));
+  oledShow("TURN 360 deg", "then Enter");
+  setRGB(false, false, true);
+  flushInput();
+
+  float angleZ = 0, maxRate = 0;
+  uint32_t lastUs = micros(), n = 0;
+  while (!Serial.available()) {
+    float av[3], gv[3];
+    if (!readImu6(av, gv)) continue;
+    const uint32_t nowUs = micros();
+    const float dt = (nowUs - lastUs) * 1e-6f;
+    lastUs = nowUs;
+    for (int i = 0; i < 3; i++) gv[i] -= bias[i];
+    const float rawMax = fmaxf(fabsf(gv[0] + bias[0]), fmaxf(fabsf(gv[1] + bias[1]), fabsf(gv[2] + bias[2])));
+    if (rawMax > maxRate) maxRate = rawMax;
+    applyBoardAlignment(gv);
+    angleZ += gv[2] * dt;
+    n++;
+  }
+  flushInput();
+  setRGB(false, false, false);
+
+  const float measured = fabsf(angleZ);
+  const float ratio = measured / 360.0f;
+  Serial.printf("Integrated rotation: %+.1f deg over %lu samples (expected 360)\n", angleZ, (unsigned long)n);
+  Serial.printf("Ratio measured/actual: %.2f   peak reported rate: %.0f dps\n", ratio, maxRate);
+  if (maxRate > 1900.0f) {
+    Serial.println(F("Peak rate hit the top of the range: the sensor saturated. Turn more slowly and repeat."));
+  }
+  if (ratio > 0.95f && ratio < 1.05f) {
+    Serial.println(F(">> Gyro scale OK."));
+    oledShow("Gyro scale OK");
+    setRGB(false, true, false);
+    return;
+  }
+  Serial.printf(">> Gyro reads %.2fx the real rotation.\n", ratio);
+  const float ranges[] = {1000, 500, 250, 125};
+  for (float r : ranges) {
+    const float expected = 2000.0f / r;
+    if (fabsf(ratio - expected) < 0.1f * expected) {
+      Serial.printf("   That matches the module running at +/-%.0f dps while the library assumes +/-2000 dps.\n", r);
+    }
+  }
+  Serial.println(F("   Paste this output back so the fix can be confirmed."));
+  oledShow("Gyro scale WRONG", "see Serial");
+  setRGB(true, false, false);
+}
+
+// =====================================================================
 // MENU
 // =====================================================================
 void printMenu() {
@@ -775,6 +851,7 @@ void printMenu() {
   Serial.println(F(" 6  Live sensor check"));
   Serial.println(F(" 7  Show stored calibration"));
   Serial.println(F(" 8  Erase calibration"));
+  Serial.println(F(" 9  Gyro scale check (diagnostic)"));
   Serial.println(F(" Recommended order: 2, 3, 1, 4, 5, then 6 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
@@ -787,6 +864,28 @@ void printMenu() {
   oledShow("Menu on Serial", l2, imuOk ? "IMU OK" : "IMU MISSING");
 }
 
+// The module's own firmware applies config writes; the library sends them
+// back-to-back with no wait and my old code ignored the results. Give each
+// write time, retry failures, and report what happened.
+bool configureImu() {
+  bool modeOk = false, accelOk = false, gyroOk = false;
+  for (int i = 0; i < 3 && !modeOk; i++) {
+    modeOk = imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
+    delay(100);
+  }
+  for (int i = 0; i < 3 && !accelOk; i++) {
+    accelOk = imu.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G);
+    delay(50);
+  }
+  for (int i = 0; i < 3 && !gyroOk; i++) {
+    gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
+    delay(50);
+  }
+  Serial.printf("IMU config: mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
+                modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  return modeOk && accelOk && gyroOk;
+}
+
 bool initImu() {
   Wire.begin();
   Wire.setClock(400000);
@@ -794,9 +893,7 @@ bool initImu() {
   for (int attempt = 0; attempt < 5; attempt++) {
     if (imu.begin()) {
       delay(50);
-      imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
-      imu.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G);
-      imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
+      configureImu();
       return true;
     }
     delay(200);
@@ -846,6 +943,7 @@ void loop() {
     case '4': calibrateMag(); break;
     case '5': calibrateBattery(); break;
     case '6': liveCheck(); break;
+    case '9': gyroScaleCheck(); break;
     case '7': printCalibration(Serial, cal); break;
     case '8': {
       Serial.println(F("Type ERASE to wipe all stored calibration:"));

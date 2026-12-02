@@ -257,6 +257,28 @@ bool readImu6(float a[3], float g[3]) {
   return true;
 }
 
+// The module's own firmware applies config writes; the library sends them
+// back-to-back with no wait and my old code ignored the results. Give each
+// write time, retry failures, and report what happened.
+bool configureImu() {
+  bool modeOk = false, accelOk = false, gyroOk = false;
+  for (int i = 0; i < 3 && !modeOk; i++) {
+    modeOk = imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
+    delay(100);
+  }
+  for (int i = 0; i < 3 && !accelOk; i++) {
+    accelOk = imu.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G);
+    delay(50);
+  }
+  for (int i = 0; i < 3 && !gyroOk; i++) {
+    gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
+    delay(50);
+  }
+  Serial.printf("IMU config: mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
+                modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  return modeOk && accelOk && gyroOk;
+}
+
 bool initImu() {
   Wire.begin();
   Wire.setClock(400000);
@@ -273,9 +295,7 @@ bool initImu() {
   if (!ok) return false;
 
   delay(50);
-  imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
-  imu.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G);
-  imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
+  configureImu();
 
   // Try 1 MHz; fall back to 400 kHz if 20 consecutive reads don't all succeed.
   Wire.setClock(1000000);
