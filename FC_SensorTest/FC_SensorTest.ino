@@ -83,7 +83,7 @@ constexpr float    BARO_DISPLAY_ALPHA        = 0.15f;  // baro-only smoothing, p
 // firmware needs time to fetch it; 10000 us is the DFRobot library's value.
 // Run FC_Calibration menu 11 to find the smallest value that still gives valid,
 // fresh data on your module. The wait does not block the loop.
-constexpr uint32_t IMU_READ_WAIT_US  = 10000;
+constexpr uint32_t IMU_READ_WAIT_US  = 7000;  // measured with menu 11: ~127 fresh samples/s (10000 gave 92)
 constexpr uint32_t DSHOT_PERIOD_US   = 1000;
 constexpr uint32_t BATTERY_PERIOD_MS = 100;
 constexpr uint32_t BARO_PERIOD_MS    = 20;
@@ -108,6 +108,9 @@ Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 Adafruit_DPS310 dps;
 Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);
 AltEstimator altEst(ALT_TIME_CONSTANT_S);
+
+// Declared here (default argument lives only here) so it can be called before its definition.
+bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
 
 CalibrationData  calData;
 CalLoadResult    calLoad = CalLoadResult::EMPTY;
@@ -268,10 +271,12 @@ bool readImu6(float a[3], float g[3]) {
 // The module's own firmware applies config writes; the library sends them
 // back-to-back with no wait and my old code ignored the results. Give each
 // write time, retry failures, and report what happened.
-bool configureImu() {
+bool configureImu(bool highPerf) {
   bool modeOk = false, accelOk = false, gyroOk = false;
+  // Ranges are always re-applied after a mode change: a mode write appears to reset them.
   for (int i = 0; i < 3 && !modeOk; i++) {
-    modeOk = imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
+    modeOk = imu.setSensorMode(highPerf ? DFRobot_Multi_DOF_IMU::eHighPerformanceMode
+                                        : DFRobot_Multi_DOF_IMU::eNormalMode);
     delay(100);
   }
   for (int i = 0; i < 3 && !accelOk; i++) {
@@ -282,8 +287,8 @@ bool configureImu() {
     gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
     delay(50);
   }
-  Serial.printf("IMU config: mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
-                modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  Serial.printf("IMU config: %s mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
+                highPerf ? "high-performance" : "normal", modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
   return modeOk && accelOk && gyroOk;
 }
 

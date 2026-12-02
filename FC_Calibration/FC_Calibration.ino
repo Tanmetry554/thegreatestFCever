@@ -67,6 +67,9 @@ DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IM
 DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
 Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);  // menu 11 only
 
+// Declared here (default argument lives only here) so it can be called before its definition.
+bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
+
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 
 bool imuOk  = false;
@@ -1165,14 +1168,69 @@ SpeedResult runSpeedStep(uint32_t waitUs, uint32_t ms) {
   return r;
 }
 
+// Sweeps the module wait in the current sensor mode and picks the best one.
+void sweepWaits(bool hp, uint32_t& outWait, float& outFresh, float& outGyroStd) {
+  const uint32_t waits[] = {10000, 7000, 5000, 3000, 2000, 1000, 500, 200, 0};
+  const int nWaits = sizeof(waits) / sizeof(waits[0]);
+  SpeedResult res[nWaits];
+  Serial.println(F("\n wait_us  reads/s  fresh/s  fail%   bad   |a| mean   |a| std  gyro std   |m| mean"));
+  setRGB(false, false, true);
+  for (int k = 0; k < nWaits; k++) {
+    char l2[22];
+    snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)waits[k]);
+    oledShow(hp ? "IMU speed: HP" : "IMU speed: normal", l2, "hands off");
+    res[k] = runSpeedStep(waits[k], 2500);
+    const SpeedResult& r = res[k];
+    Serial.printf("%8lu %8.0f %8.0f %6.1f %5lu %10.4f %9.4f %9.3f %10.1f\n", (unsigned long)r.waitUs, r.readsPerS,
+                  r.freshPerS, r.failPct, (unsigned long)r.bad, r.accelMean, r.accelStd, r.gyroStd, r.magMean);
+  }
+  setRGB(false, false, false);
+
+  // 3) A wait is VALID if its data matches the 10 ms baseline: no failed reads, no
+  //    out-of-range values, same mean, no extra noise (half-updated data shows up as
+  //    extra gyro noise). Stop at the first invalid wait: shorter ones are worse.
+  //    Repeated (stale) samples are harmless and only lower fresh/s, so they don't stop the sweep.
+  const SpeedResult& base = res[0];
+  bool good[nWaits];
+  good[0] = true;
+  for (int k = 1; k < nWaits; k++) {
+    const SpeedResult& r = res[k];
+    good[k] = r.failPct == 0.0f && r.bad == 0 &&
+              fabsf(r.accelMean - base.accelMean) < 0.01f &&
+              r.accelStd < 2.0f * base.accelStd + 0.002f &&
+              r.gyroStd < 2.0f * base.gyroStd + 0.05f &&
+              fabsf(r.magMean - base.magMean) < 0.05f * base.magMean;
+    if (!good[k]) {
+      for (int j = k + 1; j < nWaits; j++) good[j] = false;
+      break;
+    }
+  }
+  // Among the good waits, take the longest one that still gives >= 95% of the best
+  // fresh rate: shorter waits that only re-read the same sample just load the bus.
+  float bestFresh = 0;
+  for (int k = 0; k < nWaits; k++) {
+    if (good[k] && res[k].freshPerS > bestFresh) bestFresh = res[k].freshPerS;
+  }
+  int pick = 0;
+  for (int k = 0; k < nWaits; k++) {
+    if (good[k] && res[k].freshPerS >= 0.95f * bestFresh) {
+      pick = k;
+      break;
+    }
+  }
+  outWait = res[pick].waitUs;
+  outFresh = res[pick].freshPerS;
+  outGyroStd = res[pick].gyroStd;
+}
+
 void imuSpeedTest() {
   if (!requireImu()) return;
   Serial.println(F("\n[11] IMU READ SPEED TEST"));
   Serial.println(F("The module needs a wait between the register request and the read; the DFRobot"));
   Serial.println(F("library uses 10 ms. This tries shorter waits with ONE 24-byte read for accel+gyro+mag"));
   Serial.println(F("and checks the data stays valid and fresh. Put the quad on the table, hands off,"));
-  Serial.println(F("for ~25 s. Press Enter (q = cancel)."));
-  oledShow("IMU speed test", "hands off ~25 s", "Enter");
+  Serial.println(F("for ~50 s (both sensor modes). Press Enter (q = cancel)."));
+  oledShow("IMU speed test", "hands off ~50 s", "Enter");
   if (!waitForEnter()) return;
   delay(500);
   fastImu.setRanges(8.0f, 2000.0f);
@@ -1197,64 +1255,33 @@ void imuSpeedTest() {
   }
   Serial.println(F("Burst read matches the library."));
 
-  // 2) Sweep the wait.
-  const uint32_t waits[] = {10000, 7000, 5000, 3000, 2000, 1000, 500, 200, 0};
-  const int nWaits = sizeof(waits) / sizeof(waits[0]);
-  SpeedResult res[nWaits];
-  Serial.println(F("\n wait_us  reads/s  fresh/s  fail%   bad   |a| mean   |a| std  gyro std   |m| mean"));
-  setRGB(false, false, true);
-  for (int k = 0; k < nWaits; k++) {
-    char l2[22];
-    snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)waits[k]);
-    oledShow("IMU speed test", l2, "hands off");
-    res[k] = runSpeedStep(waits[k], 2500);
-    const SpeedResult& r = res[k];
-    Serial.printf("%8lu %8.0f %8.0f %6.1f %5lu %10.4f %9.4f %9.3f %10.1f\n", (unsigned long)r.waitUs, r.readsPerS,
-                  r.freshPerS, r.failPct, (unsigned long)r.bad, r.accelMean, r.accelStd, r.gyroStd, r.magMean);
+  // 2) Sweep the wait in normal mode, then in high-performance mode.
+  uint32_t modeWait[2] = {10000, 10000};
+  float modeFresh[2] = {0, 0}, modeGyroStd[2] = {0, 0};
+  for (int mode = 0; mode < 2; mode++) {
+    const bool hp = (mode == 1);
+    Serial.printf("\n=== %s mode ===\n", hp ? "HIGH-PERFORMANCE" : "NORMAL");
+    configureImu(hp);
+    delay(300);
+    sweepWaits(hp, modeWait[mode], modeFresh[mode], modeGyroStd[mode]);
   }
-  setRGB(false, false, false);
+  configureImu(IMU_HIGH_PERFORMANCE);  // back to the configured mode
   fastImu.setWaitUs(10000);
 
-  // 3) A wait is good if its data matches the 10 ms baseline AND is really new:
-  //    frozen data (zero noise) or fewer fresh samples than the baseline is stale.
-  const SpeedResult& base = res[0];
-  bool good[nWaits];
-  good[0] = true;
-  for (int k = 1; k < nWaits; k++) {
-    const SpeedResult& r = res[k];
-    good[k] = r.failPct == 0.0f && r.bad == 0 &&
-              fabsf(r.accelMean - base.accelMean) < 0.01f &&
-              r.accelStd < 2.0f * base.accelStd + 0.002f &&
-              r.gyroStd < 2.0f * base.gyroStd + 0.05f &&
-              r.gyroStd > 0.3f * base.gyroStd &&          // not frozen
-              r.freshPerS >= 0.9f * base.freshPerS &&     // not repeating old samples
-              fabsf(r.magMean - base.magMean) < 0.05f * base.magMean;
-    if (!good[k]) {
-      for (int j = k + 1; j < nWaits; j++) good[j] = false;  // stop at the first wait that misbehaves
-      break;
-    }
-  }
-  // Among the good waits, take the longest one that still gives >= 95% of the best
-  // fresh rate: shorter waits that only re-read the same sample just load the bus.
-  float bestFresh = 0;
-  for (int k = 0; k < nWaits; k++) {
-    if (good[k] && res[k].freshPerS > bestFresh) bestFresh = res[k].freshPerS;
-  }
-  int pick = 0;
-  for (int k = 0; k < nWaits; k++) {
-    if (good[k] && res[k].freshPerS >= 0.95f * bestFresh) {
-      pick = k;
-      break;
-    }
-  }
+  const int best = (modeFresh[1] > 1.1f * modeFresh[0]) ? 1 : 0;
   Serial.println();
+  Serial.printf("Normal mode          : wait %5lu us -> ~%.0f fresh samples/s, gyro noise %.3f dps\n",
+                (unsigned long)modeWait[0], modeFresh[0], modeGyroStd[0]);
+  Serial.printf("High-performance mode: wait %5lu us -> ~%.0f fresh samples/s, gyro noise %.3f dps\n",
+                (unsigned long)modeWait[1], modeFresh[1], modeGyroStd[1]);
   Serial.println(F("'fresh/s' counts samples that differ from the previous one; repeats mean the module"));
   Serial.println(F("returned the same data again, so reads/s above fresh/s adds nothing."));
-  Serial.printf(">> Recommended: constexpr uint32_t IMU_READ_WAIT_US = %lu;  (~%.0f fresh samples/s vs %.0f at 10 ms)\n",
-                (unsigned long)res[pick].waitUs, res[pick].freshPerS, base.freshPerS);
-  Serial.println(F("   Set it in FC_SensorTest.ino. If any row above shows fail% or bad > 0 at that wait, use a longer one."));
+  Serial.println(F(">> Recommended settings:"));
+  Serial.printf("   FC_Common.h     : constexpr bool     IMU_HIGH_PERFORMANCE = %s;\n", best ? "true" : "false");
+  Serial.printf("   FC_SensorTest.ino: constexpr uint32_t IMU_READ_WAIT_US  = %lu;\n", (unsigned long)modeWait[best]);
+  if (best == 1) Serial.println(F("   After switching mode, redo menu 1 (gyro bias)."));
   char l2[22];
-  snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)res[pick].waitUs);
+  snprintf(l2, sizeof(l2), "%s %lu us", best ? "HP" : "normal", (unsigned long)modeWait[best]);
   oledShow("Speed test done", l2, "see Serial");
   setRGB(false, true, false);
 }
@@ -1291,10 +1318,12 @@ void printMenu() {
 // The module's own firmware applies config writes; the library sends them
 // back-to-back with no wait and my old code ignored the results. Give each
 // write time, retry failures, and report what happened.
-bool configureImu() {
+bool configureImu(bool highPerf) {
   bool modeOk = false, accelOk = false, gyroOk = false;
+  // Ranges are always re-applied after a mode change: a mode write appears to reset them.
   for (int i = 0; i < 3 && !modeOk; i++) {
-    modeOk = imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
+    modeOk = imu.setSensorMode(highPerf ? DFRobot_Multi_DOF_IMU::eHighPerformanceMode
+                                        : DFRobot_Multi_DOF_IMU::eNormalMode);
     delay(100);
   }
   for (int i = 0; i < 3 && !accelOk; i++) {
@@ -1305,8 +1334,8 @@ bool configureImu() {
     gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
     delay(50);
   }
-  Serial.printf("IMU config: mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
-                modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  Serial.printf("IMU config: %s mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
+                highPerf ? "high-performance" : "normal", modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
   return modeOk && accelOk && gyroOk;
 }
 

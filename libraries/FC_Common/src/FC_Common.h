@@ -38,6 +38,10 @@ constexpr uint8_t PIN_OLED_SDA = 25;
 constexpr uint8_t PIN_OLED_SCL = 24;
 
 constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
+// SEN0694 operating mode: false = normal, true = high performance ("highest sampling
+// rate and accuracy" per the DFRobot library). FC_Calibration menu 11 measures both.
+// If you change it, redo gyro bias (menu 1) since the sensor's noise and offset can change.
+constexpr bool    IMU_HIGH_PERFORMANCE = false;
 constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
 
 // =====================================================================
