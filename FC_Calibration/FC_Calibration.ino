@@ -34,8 +34,8 @@ using namespace fc;
 // =====================================================================
 // SETTINGS
 // =====================================================================
-constexpr float STILL_GYRO_STD_DPS = 3.0f;    // max gyro noise (1 sigma) to count as "still". SEN0694 measured ~1.0-1.4 dps at rest
-                                              // (2000 dps range); hand movement gives 5-20+ dps.
+constexpr float STILL_GYRO_STD_DPS = 0.5f;    // max gyro noise (1 sigma) to count as "still". SEN0694 measured
+                                              // 0.09-0.14 dps at rest once the +/-2000 dps range is applied.
 constexpr float STILL_ACCEL_STD_G  = 0.02f;   // max accel noise (1 sigma) to count as "still"
 
 constexpr uint32_t GYRO_SAMPLE_MS  = 3000;

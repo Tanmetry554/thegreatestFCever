@@ -72,7 +72,9 @@ Mount the module components-up with the pin header toward the nose. If you mount
 Same formulas as the Arduino MadgwickAHRS library you used before:
 - The accelerometer axis pointing **up** reads **+1 g**.
 - +Y side raised → **roll positive**. +X (nose) raised → **pitch negative**.
-- Heading 0° when +X points to magnetic north; 90° when −Y points north.
+- Yaw 0° when +X (nose) points to magnetic north, increasing **counter-clockwise** seen from above
+  (maths convention for a Z-up frame; verified on hardware). A phone compass counts clockwise, so
+  compass heading = 360° − yaw. Phones set to true north also differ by the local declination.
 
 If the board's X isn't the quad's nose, set `BOARD_YAW_DEG`. If the mag's axes don't line up with the IMU's
 (yaw while level makes Mz swing), fix `MAG_AXIS_MAP` / `MAG_AXIS_SIGN`. Both live in `FC_Common.h`.
