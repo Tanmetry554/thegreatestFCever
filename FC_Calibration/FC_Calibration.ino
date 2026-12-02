@@ -798,15 +798,41 @@ void gyroScaleCheck() {
 
   // Integrate all three axes (after board alignment) so a mismatch between
   // gyro and accel axes shows up as the turn landing on X or Y instead of Z.
+  // The calibrated magnetometer gives an independent measurement of the real turn.
+  const bool useMag = corr.has(CAL_MAG);
+  float magYaw = 0, lastMagAngle = 0;
+  bool haveMagRef = false;
   float angle[3] = {0, 0, 0}, peak[3] = {0, 0, 0};
   uint32_t lastUs = micros(), n = 0, lastPrint = millis();
   while (!Serial.available()) {
     if (millis() - lastPrint >= 500) {
       lastPrint = millis();
-      Serial.printf("  angle so far  X %+7.1f  Y %+7.1f  Z %+7.1f deg\n", angle[0], angle[1], angle[2]);
+      Serial.printf("  gyro X %+7.1f  Y %+7.1f  Z %+7.1f deg", angle[0], angle[1], angle[2]);
+      if (useMag) Serial.printf("   | mag yaw %+7.1f deg", magYaw);
+      Serial.println();
     }
-    float av[3], gv[3];
-    if (!readImu6(av, gv)) continue;
+    float av[3], gv[3], mv[3];
+    bool ok;
+    const bool magSample = useMag && (n % 5 == 0);
+    if (magSample) {
+      ok = readImuRaw(av, gv, mv);
+    } else {
+      ok = readImu6(av, gv);
+    }
+    if (!ok) continue;
+    if (magSample) {
+      corr.mag(mv);
+      // The field seen in the body turns opposite to the body: body yaw = -(field angle change).
+      const float a = atan2f(mv[1], mv[0]) * 57.29578f;
+      if (haveMagRef) {
+        float d = a - lastMagAngle;
+        while (d > 180.0f) d -= 360.0f;
+        while (d < -180.0f) d += 360.0f;
+        magYaw -= d;
+      }
+      lastMagAngle = a;
+      haveMagRef = true;
+    }
     const uint32_t nowUs = micros();
     const float dt = (nowUs - lastUs) * 1e-6f;
     lastUs = nowUs;
@@ -823,43 +849,55 @@ void gyroScaleCheck() {
   setRGB(false, false, false);
 
   Serial.printf("Integrated over %lu samples (frame axes, Z = up):\n", (unsigned long)n);
-  Serial.printf("  X %+8.1f deg  (peak %4.0f dps)\n", angle[0], peak[0]);
-  Serial.printf("  Y %+8.1f deg  (peak %4.0f dps)\n", angle[1], peak[1]);
-  Serial.printf("  Z %+8.1f deg  (peak %4.0f dps)   <- should be about +/-360\n", angle[2], peak[2]);
+  Serial.printf("  gyro X %+8.1f deg  (peak %4.0f dps)\n", angle[0], peak[0]);
+  Serial.printf("  gyro Y %+8.1f deg  (peak %4.0f dps)\n", angle[1], peak[1]);
+  Serial.printf("  gyro Z %+8.1f deg  (peak %4.0f dps)\n", angle[2], peak[2]);
+
+  // Reference for the real turn: the magnetometer if calibrated, else the nominal 360.
+  float reference = 360.0f;
+  bool signKnown = false;
+  if (useMag) {
+    Serial.printf("  magnetometer says it turned %+.1f deg about vertical\n", magYaw);
+    if (fabsf(magYaw) > 90.0f) {
+      reference = magYaw;
+      signKnown = true;
+    } else {
+      Serial.println(F("  (mag turn under 90 deg: not usable as reference, using 360)"));
+    }
+  } else {
+    Serial.println(F("  (mag not calibrated: assuming exactly 360 deg)"));
+  }
 
   int best = 0;
   for (int i = 1; i < 3; i++) {
     if (fabsf(angle[i]) > fabsf(angle[best])) best = i;
   }
   const char* axisName = "XYZ";
-  const float ratio = fabsf(angle[best]) / 360.0f;
+  const float ratio = signKnown ? angle[best] / reference : fabsf(angle[best]) / fabsf(reference);
   const float maxPeak = fmaxf(peak[0], fmaxf(peak[1], peak[2]));
   if (maxPeak > 1900.0f) {
     Serial.println(F("Peak rate hit the top of the range: the sensor saturated. Turn more slowly and repeat."));
   }
   if (fabsf(angle[best]) < 90.0f) {
-    Serial.println(F(">> No axis integrated anywhere near 360 deg. The gyro is not tracking rotation."));
+    Serial.println(F(">> No gyro axis integrated anywhere near the real turn. The gyro is not tracking yaw."));
     oledShow("Gyro: no axis", "tracked the turn");
     setRGB(true, false, false);
   } else if (best != 2) {
-    Serial.printf(">> The turn landed on gyro %c, not Z: gyro axes don't match accel axes. Run menu 10.\n", axisName[best]);
-    Serial.printf("   Scale on that axis: %.2fx\n", ratio);
-    oledShow("Gyro axes", "MISMATCH", "see Serial");
+    Serial.printf(">> The yaw turn landed on gyro %c (%.2fx), not Z.\n", axisName[best], ratio);
+    Serial.println(F("   If menu 10 mapped that axis to roll/pitch, the gyro is inconsistent (not a simple axis swap)."));
+    oledShow("Yaw on wrong", "gyro axis", "see Serial");
     setRGB(true, false, false);
-  } else if (ratio > 0.95f && ratio < 1.05f) {
-    Serial.println(F(">> Gyro axes and scale OK."));
-    oledShow("Gyro scale OK");
+  } else if (signKnown && ratio < 0) {
+    Serial.printf(">> Yaw is on gyro Z but with the WRONG SIGN (%.2fx).\n", ratio);
+    oledShow("Gyro Z sign", "WRONG");
+    setRGB(true, false, false);
+  } else if (fabsf(ratio) > 0.95f && fabsf(ratio) < 1.05f) {
+    Serial.printf(">> Gyro Z tracks yaw correctly (%.2fx).\n", ratio);
+    oledShow("Gyro yaw OK");
     setRGB(false, true, false);
     return;
   } else {
-    Serial.printf(">> Turn is on Z (correct axis) but reads %.2fx the real rotation.\n", ratio);
-    const float ranges[] = {1000, 500, 250, 125};
-    for (float r : ranges) {
-      const float expected = 2000.0f / r;
-      if (fabsf(ratio - expected) < 0.1f * expected) {
-        Serial.printf("   That matches the module running at +/-%.0f dps while the library assumes +/-2000 dps.\n", r);
-      }
-    }
+    Serial.printf(">> Yaw is on gyro Z but reads %.2fx the real rotation.\n", fabsf(ratio));
     oledShow("Gyro scale WRONG", "see Serial");
     setRGB(true, false, false);
   }
