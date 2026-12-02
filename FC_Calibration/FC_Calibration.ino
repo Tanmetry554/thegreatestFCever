@@ -790,6 +790,12 @@ void gyroScaleCheck() {
   float bias[3];
   g.meanTo(bias);
   Serial.printf("Bias: %+.2f %+.2f %+.2f dps\n", bias[0], bias[1], bias[2]);
+  float up0[3];
+  a.meanTo(up0);
+  {
+    const float n0 = sqrtf(up0[0] * up0[0] + up0[1] * up0[1] + up0[2] * up0[2]);
+    for (int i = 0; i < 3; i++) up0[i] /= n0;
+  }
 
   Serial.println(F(">>> Now turn it one full turn, then press Enter. <<<"));
   oledShow("TURN 360 deg", "then Enter");
@@ -803,13 +809,14 @@ void gyroScaleCheck() {
   float magYaw = 0, lastMagAngle = 0;
   bool haveMagRef = false;
   float angle[3] = {0, 0, 0}, peak[3] = {0, 0, 0};
+  float maxTiltDeg = 0;  // how far the quad tipped away from its starting attitude
   uint32_t lastUs = micros(), n = 0, lastPrint = millis();
   while (!Serial.available()) {
     if (millis() - lastPrint >= 500) {
       lastPrint = millis();
       Serial.printf("  gyro X %+7.1f  Y %+7.1f  Z %+7.1f deg", angle[0], angle[1], angle[2]);
       if (useMag) Serial.printf("   | mag yaw %+7.1f deg", magYaw);
-      Serial.println();
+      Serial.printf("   | max tilt %4.0f deg\n", maxTiltDeg);
     }
     float av[3], gv[3], mv[3];
     bool ok;
@@ -820,6 +827,15 @@ void gyroScaleCheck() {
       ok = readImu6(av, gv);
     }
     if (!ok) continue;
+    {
+      const float an = sqrtf(av[0] * av[0] + av[1] * av[1] + av[2] * av[2]);
+      if (an > 0.5f) {
+        float c = (av[0] * up0[0] + av[1] * up0[1] + av[2] * up0[2]) / an;
+        c = c > 1.0f ? 1.0f : (c < -1.0f ? -1.0f : c);
+        const float tilt = acosf(c) * 57.29578f;
+        if (tilt > maxTiltDeg) maxTiltDeg = tilt;
+      }
+    }
     if (magSample) {
       corr.mag(mv);
       // The field seen in the body turns opposite to the body: body yaw = -(field angle change).
@@ -868,11 +884,21 @@ void gyroScaleCheck() {
     Serial.println(F("  (mag not calibrated: assuming exactly 360 deg)"));
   }
 
+  Serial.printf("  max tilt during the turn: %.0f deg (a flat turn stays under ~15)\n", maxTiltDeg);
   int best = 0;
   for (int i = 1; i < 3; i++) {
     if (fabsf(angle[i]) > fabsf(angle[best])) best = i;
   }
   const char* axisName = "XYZ";
+  if (maxTiltDeg > 30.0f) {
+    Serial.printf(">> NOT A FLAT TURN: the quad tipped up to %.0f deg, so this can't test yaw.\n", maxTiltDeg);
+    Serial.printf("   The gyro saw the biggest rotation about its %c axis (%+.0f deg).\n", axisName[best], angle[best]);
+    Serial.println(F("   Keep it sitting on the table the whole time and slide/spin it around, like turning a plate."));
+    oledShow("NOT FLAT", "spin it on the", "table like a plate");
+    setRGB(true, true, false);
+    Serial.println(F("   Paste this output back."));
+    return;
+  }
   const float ratio = signKnown ? angle[best] / reference : fabsf(angle[best]) / fabsf(reference);
   const float maxPeak = fmaxf(peak[0], fmaxf(peak[1], peak[2]));
   if (maxPeak > 1900.0f) {
