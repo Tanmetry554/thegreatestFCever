@@ -66,8 +66,8 @@ constexpr float    AHRS_BETA_STARTUP    = 2.0f;   // fast convergence right afte
 constexpr uint32_t AHRS_STARTUP_MS      = 3000;
 
 // Gyro bias at boot
-constexpr uint32_t GYRO_BOOT_CAL_MS   = 2000;
-constexpr float    GYRO_STILL_STD_DPS = 1.0f;
+constexpr uint32_t GYRO_BOOT_CAL_MS   = 3000;  // longer average: gyro noise is ~1.3 dps
+constexpr float    GYRO_STILL_STD_DPS = 3.0f;  // SEN0694 gyro noise at rest measured ~1.0-1.4 dps (1 sigma)
 constexpr float    ACCEL_STILL_STD_G  = 0.02f;
 
 // Barometer
