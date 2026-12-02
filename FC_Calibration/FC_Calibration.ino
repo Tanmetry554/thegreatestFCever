@@ -811,6 +811,7 @@ void gyroScaleCheck() {
     const float dt = (nowUs - lastUs) * 1e-6f;
     lastUs = nowUs;
     for (int i = 0; i < 3; i++) gv[i] -= bias[i];
+    remapGyroAxes(gv);
     applyBoardAlignment(gv);
     for (int i = 0; i < 3; i++) {
       angle[i] += gv[i] * dt;
@@ -841,7 +842,7 @@ void gyroScaleCheck() {
     oledShow("Gyro: no axis", "tracked the turn");
     setRGB(true, false, false);
   } else if (best != 2) {
-    Serial.printf(">> The turn landed on gyro %c, not Z: gyro axes don't match accel axes.\n", axisName[best]);
+    Serial.printf(">> The turn landed on gyro %c, not Z: gyro axes don't match accel axes. Run menu 10.\n", axisName[best]);
     Serial.printf("   Scale on that axis: %.2fx\n", ratio);
     oledShow("Gyro axes", "MISMATCH", "see Serial");
     setRGB(true, false, false);
@@ -866,6 +867,183 @@ void gyroScaleCheck() {
 }
 
 // =====================================================================
+// 10. GYRO AXIS MAPPING (prints constants for FC_Common.h, nothing saved)
+// =====================================================================
+// Accel with the 6-point calibration applied, in RAW accel axes (no board alignment).
+void accelCalibratedRaw(const float in[3], float out[3]) {
+  const CalibrationData& c = corr.data();
+  for (int i = 0; i < 3; i++) {
+    out[i] = (c.flags & CAL_ACCEL) ? (in[i] - c.accelBias[i]) * c.accelScale[i] : in[i];
+  }
+}
+
+int dominantAxis(const float v[3], float* fraction) {
+  int idx = 0;
+  for (int i = 1; i < 3; i++) {
+    if (fabsf(v[i]) > fabsf(v[idx])) idx = i;
+  }
+  const float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  *fraction = (n > 0) ? fabsf(v[idx]) / n : 0;
+  return idx;
+}
+
+// One ~90 deg tilt. trueRot = rotation the accelerometer saw (raw accel axes, deg),
+// gyroRot = what the gyro integrated (raw gyro axes, deg).
+bool measureTilt(const char* what, float trueRot[3], float gyroRot[3]) {
+  Serial.printf("\n%s\n", what);
+  Serial.println(F("Put the quad FLAT, hands off, press Enter (q = cancel)."));
+  oledShow("Axis map:", "flat, hands off", "Enter");
+  if (!waitForEnter()) return false;
+  delay(300);
+
+  Welford3 a, g;
+  if (!sampleImu(1500, a, g)) {
+    fail("Too few IMU reads");
+    return false;
+  }
+  if (a.maxStd() > STILL_ACCEL_STD_G || g.maxStd() > STILL_GYRO_STD_DPS) {
+    fail("Moved while it should be still");
+    return false;
+  }
+  float tmp[3], g0[3], bias[3];
+  a.meanTo(tmp);
+  accelCalibratedRaw(tmp, g0);
+  g.meanTo(bias);
+
+  Serial.println(F(">>> Tilt it 90 deg now, HOLD IT STILL in the new position, press Enter. <<<"));
+  oledShow("TILT 90 deg", "hold still", "then Enter");
+  setRGB(false, false, true);
+  flushInput();
+  float w[3] = {0, 0, 0};
+  uint32_t lastUs = micros();
+  while (!Serial.available()) {
+    float av[3], gv[3];
+    if (!readImu6(av, gv)) continue;
+    const uint32_t nowUs = micros();
+    const float dt = (nowUs - lastUs) * 1e-6f;
+    lastUs = nowUs;
+    for (int i = 0; i < 3; i++) w[i] += (gv[i] - bias[i]) * dt;
+  }
+  flushInput();
+  setRGB(false, false, false);
+
+  Welford3 a1, g1s;
+  if (!sampleImu(1000, a1, g1s)) {
+    fail("Too few IMU reads");
+    return false;
+  }
+  if (a1.maxStd() > STILL_ACCEL_STD_G) {
+    fail("Not held still after the tilt");
+    return false;
+  }
+  float g1[3];
+  a1.meanTo(tmp);
+  accelCalibratedRaw(tmp, g1);
+
+  // The "up" vector seen in the body turns by -theta about the body rotation axis u,
+  // so g0 x g1 = -sin(theta) u.
+  const float c[3] = {g0[1] * g1[2] - g0[2] * g1[1], g0[2] * g1[0] - g0[0] * g1[2], g0[0] * g1[1] - g0[1] * g1[0]};
+  const float sn = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+  const float cs = g0[0] * g1[0] + g0[1] * g1[1] + g0[2] * g1[2];
+  const float angleDeg = atan2f(sn, cs) * 57.29578f;
+  Serial.printf("Accel: tilted %.1f deg\n", angleDeg);
+  if (angleDeg < 60.0f || angleDeg > 120.0f) {
+    fail("Tilt was not about 90 deg");
+    return false;
+  }
+  for (int i = 0; i < 3; i++) {
+    trueRot[i] = -c[i] / sn * angleDeg;
+    gyroRot[i] = w[i];
+  }
+  Serial.printf("  rotation seen by accel (accel axes): X %+6.1f  Y %+6.1f  Z %+6.1f deg\n", trueRot[0], trueRot[1], trueRot[2]);
+  Serial.printf("  rotation seen by gyro  (gyro axes) : X %+6.1f  Y %+6.1f  Z %+6.1f deg\n", gyroRot[0], gyroRot[1], gyroRot[2]);
+  return true;
+}
+
+void gyroAxisMapping() {
+  if (!requireImu()) return;
+  Serial.println(F("\n[10] GYRO AXIS MAPPING"));
+  Serial.println(F("Two 90 deg tilts. The accelerometer measures how the quad really rotated and the"));
+  Serial.println(F("gyro measures what it thinks happened; comparing them gives the gyro axis mapping."));
+  Serial.println(F("Tip it over an edge so it rotates about one axis only. Any direction is fine."));
+  if (!(cal.flags & CAL_ACCEL)) {
+    Serial.println(F("(Accel not calibrated; using raw accel. Still fine for this.)"));
+  }
+
+  float r[2][3], w[2][3];
+  if (!measureTilt("STEP 1 of 2 (roll): tip it 90 deg onto its LEFT or RIGHT side.", r[0], w[0])) return;
+  if (!measureTilt("STEP 2 of 2 (pitch): tip it 90 deg NOSE UP or NOSE DOWN.", r[1], w[1])) return;
+
+  int map[3] = {-1, -1, -1};
+  int sign[3] = {0, 0, 0};
+  bool gyroUsed[3] = {false, false, false};
+  const char* axisName = "XYZ";
+  for (int k = 0; k < 2; k++) {
+    float fr, fw;
+    const int i = dominantAxis(r[k], &fr);
+    const int j = dominantAxis(w[k], &fw);
+    if (fr < 0.85f || fw < 0.85f) {
+      fail("Not a single-axis tilt. Tip straight over an edge.");
+      return;
+    }
+    if (map[i] != -1) {
+      fail("Both tilts were about the same axis. Do one roll and one pitch.");
+      return;
+    }
+    if (gyroUsed[j]) {
+      fail("Both tilts landed on the same gyro axis. Gyro data is inconsistent.");
+      return;
+    }
+    map[i] = j;
+    gyroUsed[j] = true;
+    sign[i] = (r[k][i] * w[k][j] > 0) ? 1 : -1;
+    Serial.printf("Accel axis %c <- %sgyro %c   (gyro/accel magnitude %.2f)\n",
+                  axisName[i], sign[i] > 0 ? "+" : "-", axisName[j], fabsf(w[k][j]) / fabsf(r[k][i]));
+  }
+
+  // Third axis: the one left over on each side. Its sign makes the mapping a proper
+  // rotation (determinant +1); a physical gyro can't be mirrored relative to the accel.
+  int i3 = 0, j3 = 0;
+  while (map[i3] != -1) i3++;
+  while (gyroUsed[j3]) j3++;
+  map[i3] = j3;
+  int inversions = 0;
+  for (int x = 0; x < 3; x++) {
+    for (int y = x + 1; y < 3; y++) {
+      if (map[x] > map[y]) inversions++;
+    }
+  }
+  const int parity = (inversions % 2 == 0) ? 1 : -1;
+  int others = 1;
+  for (int i = 0; i < 3; i++) {
+    if (i != i3) others *= sign[i];
+  }
+  sign[i3] = parity * others;
+  Serial.printf("Accel axis %c <- %sgyro %c   (derived: proper rotation)\n", axisName[i3], sign[i3] > 0 ? "+" : "-", axisName[j3]);
+
+  const bool identity = map[0] == 0 && map[1] == 1 && map[2] == 2 && sign[0] == 1 && sign[1] == 1 && sign[2] == 1;
+  bool current = true;
+  for (int i = 0; i < 3; i++) {
+    if (map[i] != GYRO_AXIS_MAP[i] || sign[i] != GYRO_AXIS_SIGN[i]) current = false;
+  }
+  Serial.println();
+  if (current) {
+    Serial.println(F(">> The mapping already in FC_Common.h matches. Nothing to change."));
+    oledShow("Gyro axes OK");
+    setRGB(false, true, false);
+    return;
+  }
+  Serial.println(identity ? F(">> Gyro axes match the accel axes (identity mapping).")
+                          : F(">> Gyro axes do NOT match the accel axes."));
+  Serial.println(F("Put these two lines in FC_Common.h (replacing the existing ones):"));
+  Serial.printf("constexpr uint8_t GYRO_AXIS_MAP[3]  = {%d, %d, %d};\n", map[0], map[1], map[2]);
+  Serial.printf("constexpr int8_t  GYRO_AXIS_SIGN[3] = {%d, %d, %d};\n", sign[0], sign[1], sign[2]);
+  Serial.println(F("Then re-flash and run menu 9: a flat turn should land on Z at ~1.00x."));
+  oledShow("Axis map done", "see Serial");
+  setRGB(false, true, false);
+}
+
+// =====================================================================
 // MENU
 // =====================================================================
 void printMenu() {
@@ -880,6 +1058,7 @@ void printMenu() {
   Serial.println(F(" 7  Show stored calibration"));
   Serial.println(F(" 8  Erase calibration"));
   Serial.println(F(" 9  Gyro scale check (diagnostic)"));
+  Serial.println(F("10  Gyro axis mapping (diagnostic)"));
   Serial.println(F(" Recommended order: 2, 3, 1, 4, 5, then 6 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
@@ -964,6 +1143,11 @@ void loop() {
   readLine(buf, sizeof(buf));
   setRGB(false, false, false);
 
+  if (strcmp(buf, "10") == 0) {
+    gyroAxisMapping();
+    printMenu();
+    return;
+  }
   switch (buf[0]) {
     case '1': calibrateGyro(); break;
     case '2': calibrateAccel(); break;

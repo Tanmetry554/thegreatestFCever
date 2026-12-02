@@ -64,6 +64,13 @@ constexpr float BATT_PRESENT_V     = 5.0f;   // below this, assume no LiPo (USB 
 constexpr uint8_t MAG_AXIS_MAP[3]  = {0, 1, 2};
 constexpr int8_t  MAG_AXIS_SIGN[3] = {1, 1, 1};
 
+// Maps gyro axes onto the accelerometer's RAW axes: output axis i = sign[i] * gyro[map[i]].
+// On the SEN0694 a flat 360 deg turn showed up on gyro X, not Z, so the gyro axes don't
+// match the accel axes. Measure with FC_Calibration menu 10 and paste its result here.
+// The stored gyro bias is in raw gyro axes, so changing this does NOT need a recalibration.
+constexpr uint8_t GYRO_AXIS_MAP[3]  = {0, 1, 2};
+constexpr int8_t  GYRO_AXIS_SIGN[3] = {1, 1, 1};
+
 // Rotation of the sensor board on the frame about Z, in 90-degree steps
 // (0, 90, 180, 270). If you change this you MUST redo the level calibration.
 constexpr int BOARD_YAW_DEG = 0;
@@ -301,6 +308,13 @@ inline void applyBoardAlignment(float v[3]) {
   }
 }
 
+inline void remapGyroAxes(float v[3]) {
+  const float in[3] = {v[0], v[1], v[2]};
+  for (int i = 0; i < 3; i++) {
+    v[i] = GYRO_AXIS_SIGN[i] * in[GYRO_AXIS_MAP[i]];
+  }
+}
+
 inline void remapMagAxes(float v[3]) {
   const float in[3] = {v[0], v[1], v[2]};
   for (int i = 0; i < 3; i++) {
@@ -311,7 +325,7 @@ inline void remapMagAxes(float v[3]) {
 // =====================================================================
 // SENSOR CORRECTION PIPELINE
 //   accel: raw -> (raw - bias) * scale -> board align -> level
-//   gyro : raw -> raw - bias           -> board align -> level
+//   gyro : raw -> raw - bias -> axis map -> board align -> level
 //   mag  : raw -> (raw - off) * scale  -> axis map -> board align -> level
 // =====================================================================
 class SensorCorrection {
@@ -344,6 +358,7 @@ class SensorCorrection {
 
   void gyro(float v[3]) const {
     for (int i = 0; i < 3; i++) v[i] -= gyroBias_[i];
+    remapGyroAxes(v);
     applyBoardAlignment(v);
     mat3Apply(level_, v);
   }
