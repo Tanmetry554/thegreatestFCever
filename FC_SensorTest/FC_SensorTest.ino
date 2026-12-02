@@ -1,0 +1,966 @@
+// =====================================================================
+// FC_SensorTest.ino  —  Teensy 4.1 / F330 hardware bench test
+//
+// NOT a flight controller. Reads every sensor with calibration from
+// EEPROM applied (run FC_Calibration first), runs a Madgwick AHRS, and
+// runs motor tests ONLY when you ask over Serial and confirm.
+//
+// Serial Monitor: 115200 baud, line ending = "Newline".
+//   t      full test: motor 1..4 one at a time, then all-motor sweep
+//   1..4   test a single motor
+//   a      all-motor sweep only
+//   y      confirm (after t / 1-4 / a)
+//   ANY key while motors run = immediate stop
+//   g      re-measure gyro bias (keep still)
+//   z      re-zero barometer altitude
+//   r      reset AHRS
+//   s      print stored calibration
+//   h      help
+//
+// REMOVE ALL PROPELLERS before any motor test.
+// =====================================================================
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <DShot.h>
+
+#define IMU_COMM_I2C
+#include "DFRobot_Multi_DOF_IMU.h"
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_DPS310.h>
+
+#include <FC_Common.h>
+#include <FC_Madgwick.h>
+
+using namespace fc;
+
+// =====================================================================
+// USER SETTINGS
+// =====================================================================
+
+// Motor test
+constexpr bool     AUTO_START_MOTOR_TEST  = false;  // true = run the full test by itself once the start checks pass (no confirmation)
+constexpr int16_t  SINGLE_MOTOR_COMMAND   = 180;
+constexpr int16_t  ALL_MOTORS_MAX_COMMAND = 400;    // bench ceiling (library range 0..1999)
+constexpr int16_t  DSHOT_MAX_COMMAND      = 1999;
+
+// Start conditions / safety
+constexpr float    MIN_START_BATTERY_V   = 10.5f;   // 3.5 V/cell
+constexpr float    ABORT_BATTERY_V       = 9.6f;    // 3.2 V/cell, held for 500 ms
+constexpr uint32_t ESC_ARM_TIME_MS       = 3000;    // LiPo present + zero throttle this long first
+constexpr float    START_MAX_TILT_DEG    = 30.0f;
+constexpr float    START_MAX_GYRO_DPS    = 10.0f;
+constexpr float    ABORT_GYRO_DPS        = 150.0f;  // quad rotating = props on / not held down
+constexpr float    ABORT_TILT_DEG        = 20.0f;   // attitude change since test start
+constexpr uint32_t CONFIRM_TIMEOUT_MS    = 10000;
+
+// AHRS
+constexpr bool     USE_MAG_IN_AHRS      = true;   // used only if the mag is calibrated
+constexpr float    MAG_REJECT_FRACTION  = 0.25f;  // skip mag if |m| is >25% off the calibrated field
+constexpr bool     USE_MAG_WHILE_MOTORS = false;  // ESC/PDB currents corrupt the mag on an F330
+constexpr float    AHRS_BETA            = 0.1f;
+constexpr float    AHRS_BETA_STARTUP    = 2.0f;   // fast convergence right after boot/reset
+constexpr uint32_t AHRS_STARTUP_MS      = 3000;
+
+// Gyro bias at boot
+constexpr uint32_t GYRO_BOOT_CAL_MS   = 1500;
+constexpr float    GYRO_STILL_STD_DPS = 1.0f;
+constexpr float    ACCEL_STILL_STD_G  = 0.02f;
+
+// Barometer
+constexpr int      BARO_WARMUP_SAMPLES       = 20;
+constexpr int      BARO_CAL_SAMPLES          = 25;
+constexpr float    ALTITUDE_EMA_ALPHA        = 0.15f;
+constexpr bool     BARO_BENCH_DRIFT_TRACKING = true;   // hides slow real height changes < 0.5 m. Bench only.
+constexpr float    REF_TRACK_ALPHA           = 0.002f;
+
+// Scheduling
+constexpr uint32_t IMU_PERIOD_US     = 1000;
+constexpr uint32_t DSHOT_PERIOD_US   = 1000;
+constexpr uint32_t BATTERY_PERIOD_MS = 100;
+constexpr uint32_t BARO_PERIOD_MS    = 20;
+constexpr uint32_t OLED_PERIOD_MS    = 250;
+constexpr uint32_t STATUS_PERIOD_MS  = 1000;
+constexpr uint32_t TEST_TELEM_MS     = 200;
+
+// =====================================================================
+// HARDWARE OBJECTS
+// =====================================================================
+DShot esc1(&Serial1, DShotType::DShot600);  // pin 1
+DShot esc2(&Serial2, DShotType::DShot600);  // pin 8
+DShot esc3(&Serial3, DShotType::DShot600);  // pin 14
+DShot esc4(&Serial4, DShotType::DShot600);  // pin 17
+DShot* const escs[4] = {&esc1, &esc2, &esc3, &esc4};
+
+DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IMU_I2C_ADDRESS);
+DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
+
+// clkDuring / clkAfter both 400 kHz on Wire2
+Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
+Adafruit_DPS310 dps;
+
+CalibrationData  calData;
+CalLoadResult    calLoad = CalLoadResult::EMPTY;
+SensorCorrection corr;
+Madgwick         ahrs;
+
+bool oledAvailable = false;
+
+// =====================================================================
+// STATE
+// =====================================================================
+struct ImuState {
+  bool available = false;
+  float accel[3] = {0, 0, 1};  // corrected, g
+  float gyro[3]  = {0, 0, 0};  // corrected, dps
+  float mag[3]   = {0, 0, 0};  // corrected, uT
+  float gyroNormFilt = 0;      // low-passed |gyro|, dps
+  bool magUsed = false;
+  bool gyroBiasFromBoot = false;
+  float roll = 0, pitch = 0, heading = 0;
+
+  uint32_t lastTickUs = 0;
+  uint32_t readUs = 0, readUsMaxWindow = 0, readUsMax = 0;
+  uint32_t samplesWindow = 0;
+  float rateHz = 0;
+  uint32_t failTotal = 0;
+  uint32_t failConsecutive = 0;
+  uint32_t ahrsStartMs = 0;
+} imuS;
+
+struct BaroState {
+  bool available = false;
+  float tempC = 0, pressureHpa = 0;
+  float altitude = 0;         // filtered, m
+  float refHpa = 0;
+  bool refSet = false;
+  int warmup = 0;
+  int calCount = 0;
+  double calSum = 0;
+} baro;
+
+struct BatteryState {
+  float volts = 0;
+  bool present = false;
+  uint32_t presentSinceMs = 0;
+} batt;
+
+struct MotorPhase {
+  uint8_t mask;      // bit0 = motor 1 ... bit3 = motor 4
+  int16_t peak;
+  uint16_t upMs, holdMs, downMs, pauseMs;
+};
+
+const MotorPhase SEQ_FULL[] = {
+    {0b0001, SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 1000},
+    {0b0010, SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 1000},
+    {0b0100, SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 1000},
+    {0b1000, SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 1000},
+    {0b1111, ALL_MOTORS_MAX_COMMAND, 2500, 0, 2500, 500},
+};
+const MotorPhase SEQ_SWEEP[] = {
+    {0b1111, ALL_MOTORS_MAX_COMMAND, 2500, 0, 2500, 500},
+};
+MotorPhase seqSingle[1];
+
+enum class TestMode : uint8_t { IDLE, CONFIRM, RUNNING };
+
+struct MotorTest {
+  TestMode mode = TestMode::IDLE;
+  const MotorPhase* seq = nullptr;
+  uint8_t count = 0;
+  uint8_t index = 0;
+  const char* label = "";
+  uint32_t phaseStartMs = 0;
+  uint32_t runStartMs = 0;
+  uint32_t confirmStartMs = 0;
+  int16_t cmd[4] = {0, 0, 0, 0};
+  float rollRef = 0, pitchRef = 0;
+  uint32_t lowBattSinceMs = 0;
+  uint32_t lastAbortMs = 0;
+  char message[22] = "";
+  bool autoStarted = false;
+} mt;
+
+uint32_t lastDshotUs = 0;
+uint32_t lastBatteryMs = 0, lastBaroMs = 0, lastOledMs = 0, lastStatusMs = 0, lastTelemMs = 0;
+uint32_t windowStartMs = 0;
+uint32_t loopUsMaxWindow = 0, loopUsMax = 0, lastLoopUs = 0;
+
+// =====================================================================
+// HELPERS
+// =====================================================================
+bool serialCanWrite(int bytes) {
+  // Don't let a stalled Serial Monitor block the loop.
+  return Serial && Serial.availableForWrite() >= bytes;
+}
+
+float wrap180(float a) {
+  while (a > 180.0f) a -= 360.0f;
+  while (a < -180.0f) a += 360.0f;
+  return a;
+}
+
+bool motorsRunning() { return mt.mode == TestMode::RUNNING; }
+
+bool anyMotorSpinning() {
+  for (int i = 0; i < 4; i++) {
+    if (mt.cmd[i] > 0) return true;
+  }
+  return false;
+}
+
+// =====================================================================
+// DSHOT
+// =====================================================================
+void sendMotorCommands() {
+  for (int i = 0; i < 4; i++) {
+    escs[i]->sendThrottle(mt.cmd[i], false);
+  }
+}
+
+void serviceDshot() {
+  const uint32_t now = micros();
+  if (now - lastDshotUs < DSHOT_PERIOD_US) return;
+  lastDshotUs = now;
+  sendMotorCommands();
+}
+
+void stopAllMotors() {
+  for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
+  sendMotorCommands();
+  lastDshotUs = micros();
+}
+
+// =====================================================================
+// IMU
+// =====================================================================
+bool readImuRaw(float a[3], float g[3], float m[3]) {
+  if (!imu.get9dofData(&rawAccel, &rawGyro, &rawMag)) return false;
+  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
+  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
+  m[0] = rawMag.x;   m[1] = rawMag.y;   m[2] = rawMag.z;
+  return true;
+}
+
+bool initImu() {
+  Wire.begin();
+  Wire.setClock(400000);
+  delay(100);
+
+  bool ok = false;
+  for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+    ok = imu.begin();
+    if (!ok) {
+      Serial.println(F("IMU init attempt failed, retrying..."));
+      delay(200);
+    }
+  }
+  if (!ok) return false;
+
+  delay(50);
+  imu.setSensorMode(DFRobot_Multi_DOF_IMU::eNormalMode);
+  imu.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G);
+  imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
+
+  // Try 1 MHz; fall back to 400 kHz if 20 consecutive reads don't all succeed.
+  Wire.setClock(1000000);
+  delay(20);
+  float a[3], g[3], m[3];
+  bool fastOk = true;
+  for (int i = 0; i < 20 && fastOk; i++) {
+    fastOk = readImuRaw(a, g, m);
+    delay(2);
+  }
+  if (!fastOk) {
+    Wire.setClock(400000);
+    Serial.println(F("IMU: 1 MHz unreliable, using 400 kHz."));
+  } else {
+    Serial.println(F("IMU: I2C at 1 MHz."));
+  }
+  return true;
+}
+
+// Blocking. Keeps DShot alive (zero throttle) while it runs so the ESCs stay armed.
+bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
+  double mean[3] = {0, 0, 0}, m2[3] = {0, 0, 0};
+  double aMean = 0, aM2 = 0;
+  uint32_t n = 0;
+  const uint32_t start = millis();
+  uint32_t lastUs = micros();
+
+  while (millis() - start < durationMs) {
+    serviceDshot();
+    if (micros() - lastUs < IMU_PERIOD_US) continue;
+    lastUs = micros();
+
+    float a[3], g[3], m[3];
+    if (!readImuRaw(a, g, m)) continue;
+    n++;
+    for (int i = 0; i < 3; i++) {
+      const double d = g[i] - mean[i];
+      mean[i] += d / n;
+      m2[i] += d * (g[i] - mean[i]);
+    }
+    const double an = sqrt((double)a[0] * a[0] + (double)a[1] * a[1] + (double)a[2] * a[2]);
+    const double d = an - aMean;
+    aMean += d / n;
+    aM2 += d * (an - aMean);
+  }
+
+  if (n < 200) return false;
+  for (int i = 0; i < 3; i++) {
+    if (sqrt(m2[i] / (n - 1)) > GYRO_STILL_STD_DPS) return false;
+  }
+  if (sqrt(aM2 / (n - 1)) > ACCEL_STILL_STD_G) return false;
+
+  for (int i = 0; i < 3; i++) biasOut[i] = (float)mean[i];
+  return true;
+}
+
+void runGyroBiasCal() {
+  setRGB(false, false, true);
+  Serial.println(F("Gyro bias: keep the quad still..."));
+  float b[3];
+  if (measureGyroBias(b, GYRO_BOOT_CAL_MS)) {
+    corr.setGyroBias(b);
+    imuS.gyroBiasFromBoot = true;
+    Serial.printf("Gyro bias measured: %+.3f %+.3f %+.3f dps\n", b[0], b[1], b[2]);
+  } else {
+    imuS.gyroBiasFromBoot = false;
+    corr.begin(calData);  // back to stored bias (or zero)
+    Serial.println(corr.has(CAL_GYRO) ? F("Gyro bias: movement detected, using stored EEPROM bias.")
+                                      : F("Gyro bias: movement detected and none stored. Gyro uncorrected!"));
+  }
+}
+
+void resetAhrs() {
+  ahrs.reset();
+  ahrs.setBeta(AHRS_BETA_STARTUP);
+  imuS.ahrsStartMs = millis();
+}
+
+void updateImu(uint32_t nowUs) {
+  const uint32_t t0 = micros();
+  float a[3], g[3], m[3];
+  const bool ok = readImuRaw(a, g, m);
+  imuS.readUs = micros() - t0;
+  if (imuS.readUs > imuS.readUsMaxWindow) imuS.readUsMaxWindow = imuS.readUs;
+
+  if (!ok) {
+    imuS.failTotal++;
+    imuS.failConsecutive++;
+    return;
+  }
+  imuS.failConsecutive = 0;
+  imuS.samplesWindow++;
+
+  float dt = (nowUs - imuS.lastTickUs) * 1e-6f;
+  imuS.lastTickUs = nowUs;
+  if (dt <= 0.0f || dt > 0.05f) dt = IMU_PERIOD_US * 1e-6f;  // skip absurd steps after a stall
+
+  corr.accel(a);
+  corr.gyro(g);
+  corr.mag(m);
+  memcpy(imuS.accel, a, sizeof(a));
+  memcpy(imuS.gyro, g, sizeof(g));
+  memcpy(imuS.mag, m, sizeof(m));
+
+  const float gn = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+  imuS.gyroNormFilt += 0.05f * (gn - imuS.gyroNormFilt);  // ~8 Hz at 1 kHz
+
+  if (millis() - imuS.ahrsStartMs > AHRS_STARTUP_MS) ahrs.setBeta(AHRS_BETA);
+
+  bool useMag = USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
+  if (useMag) {
+    const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const float ref = corr.data().magFieldStrength;
+    useMag = ref > 0 && fabsf(mn - ref) < MAG_REJECT_FRACTION * ref;
+  }
+  imuS.magUsed = useMag;
+
+  if (useMag) {
+    ahrs.update(g[0], g[1], g[2], a[0], a[1], a[2], m[0], m[1], m[2], dt);
+  } else {
+    ahrs.updateIMU(g[0], g[1], g[2], a[0], a[1], a[2], dt);
+  }
+
+  imuS.roll    = ahrs.rollDeg();
+  imuS.pitch   = ahrs.pitchDeg();
+  imuS.heading = ahrs.headingDeg();
+}
+
+// =====================================================================
+// BAROMETER
+// =====================================================================
+float pressureToAltitude(float p, float p0) {
+  return 44330.0f * (1.0f - powf(p / p0, 0.1903f));
+}
+
+void baroRezero() {
+  baro.refSet = false;
+  baro.calCount = 0;
+  baro.calSum = 0;
+}
+
+void updateBarometer() {
+  if (!baro.available) return;
+  if (!dps.temperatureAvailable() || !dps.pressureAvailable()) return;
+
+  sensors_event_t tEv, pEv;
+  if (!dps.getEvents(&tEv, &pEv)) return;
+
+  const float p = pEv.pressure;
+  if (isnan(p) || p < 300.0f || p > 1200.0f) return;
+
+  baro.tempC = tEv.temperature;
+  baro.pressureHpa = p;
+
+  if (baro.warmup < BARO_WARMUP_SAMPLES) {
+    baro.warmup++;
+    return;
+  }
+
+  if (!baro.refSet) {
+    baro.calSum += p;
+    baro.calCount++;
+    if (baro.calCount >= BARO_CAL_SAMPLES) {
+      baro.refHpa = (float)(baro.calSum / baro.calCount);
+      baro.refSet = true;
+      baro.altitude = 0;
+    }
+    return;
+  }
+
+  // Computed from the sample we already have. (Adafruit's readAltitude()
+  // would do a second SPI read to get the same number.)
+  const float rawAlt = pressureToAltitude(p, baro.refHpa);
+  baro.altitude += ALTITUDE_EMA_ALPHA * (rawAlt - baro.altitude);
+
+  if (BARO_BENCH_DRIFT_TRACKING && !motorsRunning() && fabsf(rawAlt) < 0.5f) {
+    baro.refHpa += REF_TRACK_ALPHA * (p - baro.refHpa);
+  }
+}
+
+// =====================================================================
+// BATTERY
+// =====================================================================
+void updateBattery(uint32_t now) {
+  const float v = corr.battery(readBatteryUncalibrated());
+  if (fabsf(v - batt.volts) > 2.0f) {
+    batt.volts = v;  // plug/unplug: jump straight there
+  } else {
+    batt.volts += 0.3f * (v - batt.volts);
+  }
+
+  const bool present = batt.volts >= BATT_PRESENT_V;
+  if (present && !batt.present) batt.presentSinceMs = now;
+  batt.present = present;
+}
+
+bool escsArmed(uint32_t now) {
+  return batt.present && (now - batt.presentSinceMs >= ESC_ARM_TIME_MS);
+}
+
+// =====================================================================
+// MOTOR TEST
+// =====================================================================
+const char* startBlocker(uint32_t now) {
+  if (!imuS.available) return "IMU not available";
+  if (imuS.failConsecutive > 5) return "IMU read errors";
+  if (!batt.present) return "No LiPo (USB only)";
+  if (batt.volts < MIN_START_BATTERY_V) return "Battery too low";
+  if (!escsArmed(now)) return "ESCs still arming";
+  if (fabsf(imuS.roll) > START_MAX_TILT_DEG || fabsf(imuS.pitch) > START_MAX_TILT_DEG) return "Frame not level";
+  if (imuS.gyroNormFilt > START_MAX_GYRO_DPS) return "Frame is moving";
+  return nullptr;
+}
+
+void setMessage(const char* msg) {
+  strncpy(mt.message, msg, sizeof(mt.message) - 1);
+  mt.message[sizeof(mt.message) - 1] = '\0';
+}
+
+void abortTest(const char* reason) {
+  stopAllMotors();
+  mt.mode = TestMode::IDLE;
+  mt.lastAbortMs = millis();
+  setMessage(reason);
+  Serial.printf("\n*** MOTORS STOPPED: %s ***\n", reason);
+}
+
+void beginRunning(uint32_t now) {
+  mt.mode = TestMode::RUNNING;
+  mt.index = 0;
+  mt.phaseStartMs = now;
+  mt.runStartMs = now;
+  mt.rollRef = imuS.roll;
+  mt.pitchRef = imuS.pitch;
+  mt.lowBattSinceMs = 0;
+  setMessage(mt.label);
+  Serial.printf("\n>>> RUNNING: %s. Send any key to stop. <<<\n", mt.label);
+}
+
+void requestTest(const MotorPhase* seq, uint8_t count, const char* label) {
+  const char* why = startBlocker(millis());
+  if (why) {
+    Serial.printf("Cannot start motor test: %s\n", why);
+    setMessage(why);
+    return;
+  }
+  mt.seq = seq;
+  mt.count = count;
+  mt.label = label;
+  mt.mode = TestMode::CONFIRM;
+  mt.confirmStartMs = millis();
+  setMessage("Send y to confirm");
+  Serial.printf("\n%s requested.\nPROPELLERS REMOVED? Send y within 10 s to start, anything else cancels.\n", label);
+}
+
+int16_t phaseThrottle(const MotorPhase& p, uint32_t t, bool& done) {
+  done = false;
+  if (t < p.upMs) return (int16_t)((int32_t)p.peak * (int32_t)t / p.upMs);
+  t -= p.upMs;
+  if (t < p.holdMs) return p.peak;
+  t -= p.holdMs;
+  if (t < p.downMs) return (int16_t)(p.peak - (int32_t)p.peak * (int32_t)t / p.downMs);
+  t -= p.downMs;
+  if (t < p.pauseMs) return 0;
+  done = true;
+  return 0;
+}
+
+const char* safetyCheck(uint32_t now) {
+  if (!imuS.available || imuS.failConsecutive > 20) return "IMU lost";
+  if (imuS.gyroNormFilt > ABORT_GYRO_DPS) return "Rotation detected";
+  if (fabsf(wrap180(imuS.roll - mt.rollRef)) > ABORT_TILT_DEG ||
+      fabsf(imuS.pitch - mt.pitchRef) > ABORT_TILT_DEG) {
+    return "Tilt detected";
+  }
+  if (batt.volts < ABORT_BATTERY_V) {
+    if (mt.lowBattSinceMs == 0) mt.lowBattSinceMs = now;
+    if (now - mt.lowBattSinceMs > 500) return "Battery low/lost";
+  } else {
+    mt.lowBattSinceMs = 0;
+  }
+  return nullptr;
+}
+
+void updateMotorTest(uint32_t now) {
+  if (mt.mode == TestMode::CONFIRM && now - mt.confirmStartMs > CONFIRM_TIMEOUT_MS) {
+    mt.mode = TestMode::IDLE;
+    setMessage("Confirm timed out");
+    Serial.println(F("Confirmation timed out. Nothing started."));
+  }
+
+  if (AUTO_START_MOTOR_TEST && !mt.autoStarted && mt.mode == TestMode::IDLE &&
+      startBlocker(now) == nullptr && baro.refSet) {
+    mt.autoStarted = true;
+    mt.seq = SEQ_FULL;
+    mt.count = sizeof(SEQ_FULL) / sizeof(SEQ_FULL[0]);
+    mt.label = "Full motor test";
+    beginRunning(now);
+  }
+
+  if (mt.mode != TestMode::RUNNING) {
+    for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
+    return;
+  }
+
+  const char* reason = safetyCheck(now);
+  if (reason) {
+    abortTest(reason);
+    return;
+  }
+
+  bool done = false;
+  const MotorPhase& p = mt.seq[mt.index];
+  int16_t thr = phaseThrottle(p, now - mt.phaseStartMs, done);
+
+  if (done) {
+    mt.index++;
+    mt.phaseStartMs = now;
+    for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
+    if (mt.index >= mt.count) {
+      stopAllMotors();
+      mt.mode = TestMode::IDLE;
+      setMessage("Test complete");
+      Serial.println(F("\n>>> Motor test complete. <<<"));
+    }
+    return;
+  }
+
+  thr = constrain(thr, (int16_t)0, DSHOT_MAX_COMMAND);
+  for (int i = 0; i < 4; i++) {
+    mt.cmd[i] = (p.mask & (1 << i)) ? thr : 0;
+  }
+}
+
+// =====================================================================
+// SERIAL COMMANDS
+// =====================================================================
+void printHelp() {
+  Serial.println(F("\nCommands: t=full test  1-4=single motor  a=all-motor sweep  y=confirm"));
+  Serial.println(F("          g=gyro bias  z=zero baro  r=reset AHRS  s=show calibration  h=help"));
+  Serial.println(F("          While motors run: ANY key stops them."));
+}
+
+void handleSerial(uint32_t now) {
+  while (Serial.available()) {
+    const char c = (char)Serial.read();
+
+    if (mt.mode == TestMode::RUNNING) {
+      // Ignore the newline that trails the 'y' that started the test.
+      if ((c == '\r' || c == '\n') && now - mt.runStartMs < 300) continue;
+      abortTest("Stopped by user");
+      while (Serial.available()) Serial.read();
+      return;
+    }
+
+    if (c == '\r' || c == '\n' || c == ' ') continue;
+
+    if (mt.mode == TestMode::CONFIRM) {
+      if (c == 'y' || c == 'Y') {
+        const char* why = startBlocker(now);
+        if (why) {
+          mt.mode = TestMode::IDLE;
+          setMessage(why);
+          Serial.printf("Cannot start: %s\n", why);
+        } else {
+          beginRunning(now);
+        }
+      } else {
+        mt.mode = TestMode::IDLE;
+        setMessage("Cancelled");
+        Serial.println(F("Cancelled."));
+      }
+      continue;
+    }
+
+    switch (c) {
+      case 't': case 'T':
+        requestTest(SEQ_FULL, sizeof(SEQ_FULL) / sizeof(SEQ_FULL[0]), "Full motor test");
+        break;
+      case '1': case '2': case '3': case '4': {
+        static char label[16];
+        const int idx = c - '1';
+        seqSingle[0] = {(uint8_t)(1 << idx), SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 500};
+        snprintf(label, sizeof(label), "Motor %d test", idx + 1);
+        requestTest(seqSingle, 1, label);
+        break;
+      }
+      case 'a': case 'A':
+        requestTest(SEQ_SWEEP, 1, "All-motor sweep");
+        break;
+      case 'g': case 'G':
+        if (imuS.available) {
+          runGyroBiasCal();
+          resetAhrs();
+        }
+        break;
+      case 'z': case 'Z':
+        baroRezero();
+        Serial.println(F("Barometer re-zeroing..."));
+        break;
+      case 'r': case 'R':
+        resetAhrs();
+        Serial.println(F("AHRS reset."));
+        break;
+      case 's': case 'S':
+        printCalibration(Serial, calData);
+        break;
+      case 'h': case 'H': case '?':
+        printHelp();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// =====================================================================
+// STATUS LED
+// =====================================================================
+void updateStatusLED(uint32_t now) {
+  // 1. Recent abort: fast red flash (3 s)
+  if (mt.lastAbortMs && now - mt.lastAbortMs < 3000) {
+    setRGB((now / 80) % 2 == 0, false, false);
+    return;
+  }
+  // 2. Sensor missing: red / magenta blink
+  if (!baro.available || !imuS.available) {
+    setRGB(true, false, (now / 150) % 2 == 0);
+    return;
+  }
+  // 3. Motor test running: magenta while spinning, blue during pauses
+  if (mt.mode == TestMode::RUNNING) {
+    if (anyMotorSpinning()) setRGB(true, false, true);
+    else setRGB(false, false, true);
+    return;
+  }
+  // 4. Waiting for confirmation: white blink
+  if (mt.mode == TestMode::CONFIRM) {
+    const bool on = (now / 200) % 2 == 0;
+    setRGB(on, on, on);
+    return;
+  }
+  // 5. Barometer zeroing: fast blue blink
+  if (!baro.refSet) {
+    setRGB(false, false, (now / 120) % 2 == 0);
+    return;
+  }
+  // 6. LiPo just connected, ESCs arming: cyan blink
+  if (batt.present && !escsArmed(now)) {
+    const bool on = (now / 300) % 2 == 0;
+    setRGB(false, on, on);
+    return;
+  }
+  // 7. Idle: battery state
+  const float cellV = batt.volts / BATT_CELLS;
+  if (!batt.present) {
+    setRGB(false, (now / 1000) % 2 == 0, false);  // USB only: slow green heartbeat
+  } else if (cellV >= 3.7f) {
+    setRGB(false, true, false);                    // green
+  } else if (cellV >= 3.5f) {
+    setRGB(true, true, false);                     // yellow
+  } else {
+    setRGB((now / 250) % 2 == 0, false, false);    // blinking red
+  }
+}
+
+// =====================================================================
+// OLED  (blocking ~25 ms at 400 kHz, so never while motors run)
+// =====================================================================
+void updateOLED(uint32_t now) {
+  if (!oledAvailable) return;
+  char line[24];
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  if (batt.present) snprintf(line, sizeof(line), "FC TEST   Bat %5.2fV", batt.volts);
+  else snprintf(line, sizeof(line), "FC TEST   Bat: USB");
+  display.print(line);
+
+  display.setCursor(0, 9);
+  if (!baro.available) snprintf(line, sizeof(line), "Baro: ERROR (SPI)");
+  else if (!baro.refSet) snprintf(line, sizeof(line), "Alt: zeroing...");
+  else snprintf(line, sizeof(line), "Alt%+6.2fm P%7.1f", baro.altitude, baro.pressureHpa);
+  display.print(line);
+
+  display.setCursor(0, 18);
+  if (imuS.available) snprintf(line, sizeof(line), "R%+6.1f P%+6.1f", imuS.roll, imuS.pitch);
+  else snprintf(line, sizeof(line), "IMU: NOT DETECTED");
+  display.print(line);
+
+  display.setCursor(0, 27);
+  if (imuS.available) snprintf(line, sizeof(line), "Y%5.1f Gz%+6.1f", imuS.heading, imuS.gyro[2]);
+  else snprintf(line, sizeof(line), "Check Wire 18/19");
+  display.print(line);
+
+  display.setCursor(0, 36);
+  snprintf(line, sizeof(line), "IMU %4.0fHz Mag:%s", imuS.rateHz, imuS.magUsed ? "ON" : "OFF");
+  display.print(line);
+
+  display.setCursor(0, 45);
+  snprintf(line, sizeof(line), "Cal G%c A%c L%c M%c B%c",
+           imuS.gyroBiasFromBoot ? '*' : (corr.has(CAL_GYRO) ? '+' : '-'),
+           corr.has(CAL_ACCEL) ? '+' : '-', corr.has(CAL_LEVEL) ? '+' : '-',
+           corr.has(CAL_MAG) ? '+' : '-', corr.has(CAL_BATTERY) ? '+' : '-');
+  display.print(line);
+
+  display.setCursor(0, 55);
+  if (mt.mode == TestMode::CONFIRM) display.print(F("CONFIRM: send y"));
+  else if (mt.message[0]) display.print(mt.message);
+  else if (batt.present && !escsArmed(now)) display.print(F("ESC arming..."));
+  else display.print(F("IDLE  t/1-4/a = test"));
+
+  display.display();
+}
+
+// =====================================================================
+// SERIAL STATUS
+// =====================================================================
+void printStatus() {
+  if (!serialCanWrite(600)) return;
+
+  Serial.println(F("--------------------------"));
+  if (batt.present) Serial.printf("Battery: %.2f V (%.2f V/cell)\n", batt.volts, batt.volts / BATT_CELLS);
+  else Serial.println(F("Battery: not connected (USB)"));
+
+  if (baro.available) {
+    Serial.printf("Baro: %.2f hPa, %.2f C", baro.pressureHpa, baro.tempC);
+    if (baro.refSet) Serial.printf(", ref %.2f hPa, alt %+.2f m\n", baro.refHpa, baro.altitude);
+    else Serial.println(F(", zeroing..."));
+  } else {
+    Serial.println(F("Baro: NOT DETECTED"));
+  }
+
+  if (imuS.available) {
+    Serial.printf("IMU: %.0f Hz, read %lu us (max %lu), errors %lu, mag %s\n",
+                  imuS.rateHz, (unsigned long)imuS.readUs, (unsigned long)imuS.readUsMax,
+                  (unsigned long)imuS.failTotal, imuS.magUsed ? "used" : "not used");
+    Serial.printf("Attitude R/P/Y: %+.2f / %+.2f / %.2f deg\n", imuS.roll, imuS.pitch, imuS.heading);
+    Serial.printf("Accel g : %+.4f %+.4f %+.4f\n", imuS.accel[0], imuS.accel[1], imuS.accel[2]);
+    Serial.printf("Gyro dps: %+.3f %+.3f %+.3f\n", imuS.gyro[0], imuS.gyro[1], imuS.gyro[2]);
+    Serial.printf("Mag uT  : %+.2f %+.2f %+.2f\n", imuS.mag[0], imuS.mag[1], imuS.mag[2]);
+  } else {
+    Serial.println(F("IMU: NOT DETECTED"));
+  }
+  Serial.printf("Loop max: %lu us\n", (unsigned long)loopUsMax);
+
+  const char* why = startBlocker(millis());
+  Serial.printf("Motors: %s\n", why ? why : "ready (t / 1-4 / a)");
+}
+
+void printTestTelemetry() {
+  if (!serialCanWrite(120)) return;
+  Serial.printf("[%s] cmd %4d %4d %4d %4d | bat %5.2fV | |gyro| %5.1f dps | R%+5.1f P%+5.1f\n",
+                mt.label, mt.cmd[0], mt.cmd[1], mt.cmd[2], mt.cmd[3], batt.volts,
+                imuS.gyroNormFilt, imuS.roll, imuS.pitch);
+}
+
+// =====================================================================
+// SETUP
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+  const uint32_t t0 = millis();
+  while (!Serial && millis() - t0 < 1500) {
+  }
+
+  ledInit();
+  setRGB(false, false, false);
+  batteryInit();
+
+  calLoad = loadCalibration(calData);
+  corr.begin(calData);
+
+  // OLED on Wire2
+  Wire2.setSDA(PIN_OLED_SDA);
+  Wire2.setSCL(PIN_OLED_SCL);
+  Wire2.begin();
+  oledAvailable = display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS);
+  if (oledAvailable) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 0);
+    display.println(F("FC TEST booting"));
+    display.println(F("Keep quad still"));
+    display.display();
+  }
+
+  // IMU
+  imuS.available = initImu();
+  Serial.println(imuS.available ? F("SEN0694 IMU detected.") : F("SEN0694 IMU NOT detected!"));
+
+  // Barometer
+  SPI.begin();
+  baro.available = dps.begin_SPI(PIN_BARO_CS, &SPI);
+  if (baro.available) {
+    dps.configurePressure(DPS310_32HZ, DPS310_8SAMPLES);
+    dps.configureTemperature(DPS310_32HZ, DPS310_8SAMPLES);
+    Serial.println(F("DPS310 detected."));
+  } else {
+    Serial.println(F("DPS310 NOT detected!"));
+  }
+
+  // Battery
+  batt.volts = corr.battery(readBatteryUncalibrated());
+  batt.present = batt.volts >= BATT_PRESENT_V;
+  batt.presentSinceMs = millis();
+
+  // Gyro bias (sends zero-throttle DShot frames while it runs)
+  if (imuS.available) runGyroBiasCal();
+  resetAhrs();
+
+  Serial.println();
+  Serial.println(F("================================"));
+  Serial.println(F("TEENSY 4.1 F330 BENCH TEST"));
+  Serial.println(F("================================"));
+  Serial.printf("Calibration: %s\n", calLoadResultText(calLoad));
+  if (calLoad == CalLoadResult::OK) {
+    if (!corr.has(CAL_ACCEL)) Serial.println(F("  ! accel not calibrated"));
+    if (!corr.has(CAL_LEVEL)) Serial.println(F("  ! level trim not set"));
+    if (!corr.has(CAL_MAG)) Serial.println(F("  ! mag not calibrated: AHRS runs 6-DOF, yaw will drift"));
+    if (!corr.has(CAL_BATTERY)) Serial.println(F("  ! battery uses nominal resistor values"));
+  } else {
+    Serial.println(F("  ! Run FC_Calibration first. Raw sensor values in use."));
+  }
+  Serial.printf("OLED: %s\n", oledAvailable ? "READY" : "NOT DETECTED");
+  Serial.printf("Motor auto-start: %s\n", AUTO_START_MOTOR_TEST ? "ON" : "OFF (command + confirm)");
+  Serial.println(F("REMOVE ALL PROPELLERS BEFORE ANY MOTOR TEST."));
+  printHelp();
+
+  const uint32_t nowUs = micros();
+  imuS.lastTickUs = nowUs;
+  lastDshotUs = nowUs;
+  lastLoopUs = nowUs;
+  windowStartMs = millis();
+}
+
+// =====================================================================
+// LOOP
+// =====================================================================
+void loop() {
+  const uint32_t nowUs = micros();
+  const uint32_t now = millis();
+
+  // Loop timing (worst case per second)
+  const uint32_t loopUs = nowUs - lastLoopUs;
+  lastLoopUs = nowUs;
+  if (loopUs > loopUsMaxWindow) loopUsMaxWindow = loopUs;
+
+  // 1 kHz IMU + AHRS
+  if (imuS.available && nowUs - imuS.lastTickUs >= IMU_PERIOD_US) {
+    updateImu(nowUs);
+  }
+
+  handleSerial(now);
+  updateMotorTest(now);
+  serviceDshot();
+
+  if (now - lastBatteryMs >= BATTERY_PERIOD_MS) {
+    lastBatteryMs = now;
+    updateBattery(now);
+  }
+
+  if (now - lastBaroMs >= BARO_PERIOD_MS) {
+    lastBaroMs = now;
+    updateBarometer();
+  }
+
+  updateStatusLED(now);
+
+  if (!motorsRunning() && now - lastOledMs >= OLED_PERIOD_MS) {
+    lastOledMs = now;
+    updateOLED(now);
+  }
+
+  if (motorsRunning()) {
+    if (now - lastTelemMs >= TEST_TELEM_MS) {
+      lastTelemMs = now;
+      printTestTelemetry();
+    }
+  } else if (mt.mode == TestMode::IDLE && now - lastStatusMs >= STATUS_PERIOD_MS) {
+    lastStatusMs = now;
+    printStatus();
+  }
+
+  // Once-per-second statistics
+  if (now - windowStartMs >= 1000) {
+    const uint32_t elapsed = now - windowStartMs;
+    imuS.rateHz = imuS.samplesWindow * 1000.0f / elapsed;
+    imuS.samplesWindow = 0;
+    imuS.readUsMax = imuS.readUsMaxWindow;
+    imuS.readUsMaxWindow = 0;
+    loopUsMax = loopUsMaxWindow;
+    loopUsMaxWindow = 0;
+    windowStartMs = now;
+  }
+}

@@ -1,0 +1,386 @@
+// =====================================================================
+// FC_Common.h
+// Shared by FC_Calibration.ino and FC_SensorTest.ino.
+//
+// Holds: pin map, battery divider constants, sensor orientation,
+//        the EEPROM calibration record (with CRC), and the functions
+//        that apply calibration to raw sensor readings.
+//
+// If you change CalibrationData in ANY way, bump CAL_VERSION.
+// Old EEPROM contents are then rejected instead of being misread.
+// =====================================================================
+#pragma once
+
+#include <Arduino.h>
+#include <EEPROM.h>
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+namespace fc {
+
+// =====================================================================
+// HARDWARE MAP (Teensy 4.1)
+// =====================================================================
+// ESCs: Serial1 (pin 1), Serial2 (pin 8), Serial3 (pin 14), Serial4 (pin 17)
+// IMU : Wire  (SDA 18 / SCL 19), DFRobot SEN0694 @ 0x4A
+// Baro: SPI   (CS 10, MOSI 11, MISO 12, SCK 13), DPS310
+// OLED: Wire2 (SDA 25 / SCL 24), SSD1306 @ 0x3C
+
+constexpr uint8_t PIN_LED_R = 4;
+constexpr uint8_t PIN_LED_G = 5;
+constexpr uint8_t PIN_LED_B = 6;
+constexpr bool    LED_COMMON_ANODE = false;
+
+constexpr uint8_t PIN_BATTERY  = 23;   // A9
+constexpr uint8_t PIN_BARO_CS  = 10;
+constexpr uint8_t PIN_OLED_SDA = 25;
+constexpr uint8_t PIN_OLED_SCL = 24;
+
+constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
+constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
+
+// =====================================================================
+// BATTERY DIVIDER (68k top, 10k bottom)
+// 12.6 V (full 3S) -> 1.615 V at the pin. Safe for the 3.3 V ADC.
+// =====================================================================
+constexpr float BATT_R1_OHM        = 68000.0f;
+constexpr float BATT_R2_OHM        = 10000.0f;
+constexpr float BATT_DIVIDER_RATIO = (BATT_R1_OHM + BATT_R2_OHM) / BATT_R2_OHM;  // 7.8
+constexpr float ADC_VREF           = 3.3f;
+constexpr int   ADC_BITS           = 12;
+constexpr float ADC_MAX_COUNTS     = 4095.0f;
+constexpr int   BATT_CELLS         = 3;
+constexpr float BATT_PRESENT_V     = 5.0f;   // below this, assume no LiPo (USB power only)
+
+// =====================================================================
+// SENSOR ORIENTATION
+// Check these with the "Live sensor check" in FC_Calibration.
+// =====================================================================
+
+// Maps magnetometer axes onto accel/gyro axes. Output axis i = sign[i] * mag[map[i]].
+// Identity by default. The mag calibration is stored in RAW mag axes, so changing
+// this does NOT require redoing the mag calibration.
+constexpr uint8_t MAG_AXIS_MAP[3]  = {0, 1, 2};
+constexpr int8_t  MAG_AXIS_SIGN[3] = {1, 1, 1};
+
+// Rotation of the sensor board on the frame about Z, in 90-degree steps
+// (0, 90, 180, 270). If you change this you MUST redo the level calibration.
+constexpr int BOARD_YAW_DEG = 0;
+
+// =====================================================================
+// LED
+// =====================================================================
+inline void ledInit() {
+  pinMode(PIN_LED_R, OUTPUT);
+  pinMode(PIN_LED_G, OUTPUT);
+  pinMode(PIN_LED_B, OUTPUT);
+}
+
+inline void setRGB(bool r, bool g, bool b) {
+  digitalWrite(PIN_LED_R, (LED_COMMON_ANODE ? !r : r) ? HIGH : LOW);
+  digitalWrite(PIN_LED_G, (LED_COMMON_ANODE ? !g : g) ? HIGH : LOW);
+  digitalWrite(PIN_LED_B, (LED_COMMON_ANODE ? !b : b) ? HIGH : LOW);
+}
+
+// =====================================================================
+// BATTERY ADC
+// =====================================================================
+inline void batteryInit() {
+  analogReadResolution(ADC_BITS);
+  analogReadAveraging(4);
+  // Teensy 4.x pins have a "keeper" enabled by default. It loads a
+  // high-impedance divider (~8.7k source here) and skews the reading.
+  // INPUT_DISABLE turns off the digital input path for the pin.
+  pinMode(PIN_BATTERY, INPUT_DISABLE);
+}
+
+// Battery voltage from the nominal resistor values, WITHOUT the calibration scale.
+inline float readBatteryUncalibrated() {
+  uint32_t total = 0;
+  for (int i = 0; i < 8; i++) {
+    total += analogRead(PIN_BATTERY);
+  }
+  const float counts = total / 8.0f;
+  return (counts / ADC_MAX_COUNTS) * ADC_VREF * BATT_DIVIDER_RATIO;
+}
+
+// =====================================================================
+// EEPROM CALIBRATION RECORD
+// =====================================================================
+constexpr uint32_t CAL_MAGIC          = 0x31434346UL;  // "FCC1"
+constexpr uint16_t CAL_VERSION        = 1;
+constexpr int      CAL_EEPROM_ADDRESS = 0;
+
+enum CalFlag : uint32_t {
+  CAL_GYRO    = 1UL << 0,
+  CAL_ACCEL   = 1UL << 1,
+  CAL_LEVEL   = 1UL << 2,
+  CAL_MAG     = 1UL << 3,
+  CAL_BATTERY = 1UL << 4,
+};
+
+struct CalibrationData {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t length;
+  uint32_t flags;             // which CalFlag sections are valid
+
+  float gyroBias[3];          // deg/s, raw sensor axes
+  float accelBias[3];         // g, raw sensor axes
+  float accelScale[3];        // unitless
+  float levelGravity[3];      // unit gravity vector measured with the quad level (after accel cal + board yaw)
+  float magOffset[3];         // uT, raw mag axes (hard iron)
+  float magScale[3];          // unitless, raw mag axes (diagonal soft iron)
+  float magFieldStrength;     // uT, local field magnitude after calibration
+  float magFitErrorPct;       // residual spread of |mag| after calibration, %
+  float batteryScale;         // multiply the uncalibrated battery voltage by this
+
+  uint32_t crc;               // CRC32 of every byte before this field. MUST stay last.
+};
+
+inline void setCalibrationDefaults(CalibrationData& c) {
+  memset(&c, 0, sizeof(c));
+  for (int i = 0; i < 3; i++) {
+    c.accelScale[i] = 1.0f;
+    c.magScale[i]   = 1.0f;
+  }
+  c.levelGravity[2] = 1.0f;
+  c.batteryScale    = 1.0f;
+}
+
+inline uint32_t crc32(const uint8_t* data, size_t len) {
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
+    }
+  }
+  return ~crc;
+}
+
+inline uint32_t calibrationCrc(const CalibrationData& c) {
+  return crc32(reinterpret_cast<const uint8_t*>(&c), offsetof(CalibrationData, crc));
+}
+
+enum class CalLoadResult : uint8_t { OK, EMPTY, WRONG_VERSION, BAD_CRC, BAD_VALUES };
+
+inline const char* calLoadResultText(CalLoadResult r) {
+  switch (r) {
+    case CalLoadResult::OK:            return "OK";
+    case CalLoadResult::EMPTY:         return "EMPTY (never calibrated)";
+    case CalLoadResult::WRONG_VERSION: return "WRONG VERSION (recalibrate)";
+    case CalLoadResult::BAD_CRC:       return "CORRUPT (CRC mismatch)";
+    case CalLoadResult::BAD_VALUES:    return "INVALID VALUES";
+  }
+  return "?";
+}
+
+inline bool calibrationValuesFinite(const CalibrationData& c) {
+  const float* f = &c.gyroBias[0];
+  const size_t count = (offsetof(CalibrationData, crc) - offsetof(CalibrationData, gyroBias)) / sizeof(float);
+  for (size_t i = 0; i < count; i++) {
+    if (!isfinite(f[i])) return false;
+  }
+  return true;
+}
+
+// On any failure `out` is set to defaults (no corrections applied).
+inline CalLoadResult loadCalibration(CalibrationData& out) {
+  CalibrationData tmp;
+  EEPROM.get(CAL_EEPROM_ADDRESS, tmp);
+
+  CalLoadResult result = CalLoadResult::OK;
+  if (tmp.magic != CAL_MAGIC) {
+    result = CalLoadResult::EMPTY;
+  } else if (tmp.version != CAL_VERSION || tmp.length != sizeof(CalibrationData)) {
+    result = CalLoadResult::WRONG_VERSION;
+  } else if (tmp.crc != calibrationCrc(tmp)) {
+    result = CalLoadResult::BAD_CRC;
+  } else if (!calibrationValuesFinite(tmp)) {
+    result = CalLoadResult::BAD_VALUES;
+  }
+
+  if (result == CalLoadResult::OK) {
+    out = tmp;
+  } else {
+    setCalibrationDefaults(out);
+  }
+  return result;
+}
+
+// Writes the record and reads it back. EEPROM.put() only rewrites bytes
+// that changed, so repeated saves don't wear the flash needlessly.
+inline bool saveCalibration(CalibrationData& c) {
+  c.magic   = CAL_MAGIC;
+  c.version = CAL_VERSION;
+  c.length  = sizeof(CalibrationData);
+  c.crc     = calibrationCrc(c);
+  EEPROM.put(CAL_EEPROM_ADDRESS, c);
+
+  CalibrationData check;
+  EEPROM.get(CAL_EEPROM_ADDRESS, check);
+  return memcmp(&check, &c, sizeof(CalibrationData)) == 0;
+}
+
+inline void eraseCalibration() {
+  for (size_t i = 0; i < sizeof(CalibrationData); i++) {
+    EEPROM.update(CAL_EEPROM_ADDRESS + (int)i, 0xFF);
+  }
+}
+
+// =====================================================================
+// ROTATION HELPERS
+// =====================================================================
+struct Mat3 {
+  float m[3][3];
+};
+
+inline Mat3 mat3Identity() {
+  Mat3 r = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  return r;
+}
+
+inline void mat3Apply(const Mat3& R, float v[3]) {
+  const float x = v[0], y = v[1], z = v[2];
+  v[0] = R.m[0][0] * x + R.m[0][1] * y + R.m[0][2] * z;
+  v[1] = R.m[1][0] * x + R.m[1][1] * y + R.m[1][2] * z;
+  v[2] = R.m[2][0] * x + R.m[2][1] * y + R.m[2][2] * z;
+}
+
+// Smallest rotation that turns the measured gravity direction into +Z.
+// Contains no yaw component, so it only corrects board tilt on the frame.
+inline Mat3 rotationGravityToZ(const float gIn[3]) {
+  const float n = sqrtf(gIn[0] * gIn[0] + gIn[1] * gIn[1] + gIn[2] * gIn[2]);
+  if (n < 1e-6f) return mat3Identity();
+
+  const float a[3] = {gIn[0] / n, gIn[1] / n, gIn[2] / n};
+  // v = a x (0,0,1) = (a.y, -a.x, 0); c = a . (0,0,1) = a.z
+  const float vx = a[1];
+  const float vy = -a[0];
+  const float s2 = vx * vx + vy * vy;
+  const float c  = a[2];
+  if (s2 < 1e-12f || c <= 0.0f) return mat3Identity();  // already level, or nonsense (upside down)
+
+  const float k = (1.0f - c) / s2;
+  // R = I + [v]x + k * (v v^T - |v|^2 I),   vz = 0
+  Mat3 R;
+  R.m[0][0] = 1.0f + k * (vx * vx - s2);
+  R.m[0][1] = k * vx * vy;
+  R.m[0][2] = vy;
+  R.m[1][0] = k * vx * vy;
+  R.m[1][1] = 1.0f + k * (vy * vy - s2);
+  R.m[1][2] = -vx;
+  R.m[2][0] = -vy;
+  R.m[2][1] = vx;
+  R.m[2][2] = 1.0f - k * s2;
+  return R;
+}
+
+inline void applyBoardYaw(float v[3]) {
+  const float x = v[0], y = v[1];
+  switch (BOARD_YAW_DEG) {
+    case 90:  v[0] =  y; v[1] = -x; break;
+    case 180: v[0] = -x; v[1] = -y; break;
+    case 270: v[0] = -y; v[1] =  x; break;
+    default: break;
+  }
+}
+
+inline void remapMagAxes(float v[3]) {
+  const float in[3] = {v[0], v[1], v[2]};
+  for (int i = 0; i < 3; i++) {
+    v[i] = MAG_AXIS_SIGN[i] * in[MAG_AXIS_MAP[i]];
+  }
+}
+
+// =====================================================================
+// SENSOR CORRECTION PIPELINE
+//   accel: raw -> (raw - bias) * scale -> board yaw -> level
+//   gyro : raw -> raw - bias           -> board yaw -> level
+//   mag  : raw -> (raw - off) * scale  -> axis map -> board yaw -> level
+// =====================================================================
+class SensorCorrection {
+ public:
+  void begin(const CalibrationData& c) {
+    cal_ = c;
+    level_ = (c.flags & CAL_LEVEL) ? rotationGravityToZ(c.levelGravity) : mat3Identity();
+    for (int i = 0; i < 3; i++) {
+      gyroBias_[i] = (c.flags & CAL_GYRO) ? c.gyroBias[i] : 0.0f;
+    }
+  }
+
+  // Override the stored gyro bias (e.g. with a fresh measurement at boot).
+  void setGyroBias(const float b[3]) {
+    for (int i = 0; i < 3; i++) gyroBias_[i] = b[i];
+  }
+  const float* gyroBias() const { return gyroBias_; }
+
+  void accelNoLevel(float v[3]) const {
+    if (cal_.flags & CAL_ACCEL) {
+      for (int i = 0; i < 3; i++) v[i] = (v[i] - cal_.accelBias[i]) * cal_.accelScale[i];
+    }
+    applyBoardYaw(v);
+  }
+
+  void accel(float v[3]) const {
+    accelNoLevel(v);
+    mat3Apply(level_, v);
+  }
+
+  void gyro(float v[3]) const {
+    for (int i = 0; i < 3; i++) v[i] -= gyroBias_[i];
+    applyBoardYaw(v);
+    mat3Apply(level_, v);
+  }
+
+  void mag(float v[3]) const {
+    if (cal_.flags & CAL_MAG) {
+      for (int i = 0; i < 3; i++) v[i] = (v[i] - cal_.magOffset[i]) * cal_.magScale[i];
+    }
+    remapMagAxes(v);
+    applyBoardYaw(v);
+    mat3Apply(level_, v);
+  }
+
+  float battery(float uncalibratedVolts) const {
+    return uncalibratedVolts * ((cal_.flags & CAL_BATTERY) ? cal_.batteryScale : 1.0f);
+  }
+
+  bool has(uint32_t flag) const { return (cal_.flags & flag) != 0; }
+  const CalibrationData& data() const { return cal_; }
+
+ private:
+  CalibrationData cal_{};
+  Mat3 level_ = mat3Identity();
+  float gyroBias_[3] = {0, 0, 0};
+};
+
+// =====================================================================
+// PRINTING
+// =====================================================================
+inline void printCalibration(Print& out, const CalibrationData& c) {
+  out.println(F("---- Stored calibration ----"));
+  out.printf("Gyro    [%s] bias dps : %+.3f %+.3f %+.3f\n",
+             (c.flags & CAL_GYRO) ? "OK" : "--", c.gyroBias[0], c.gyroBias[1], c.gyroBias[2]);
+  out.printf("Accel   [%s] bias g   : %+.4f %+.4f %+.4f\n",
+             (c.flags & CAL_ACCEL) ? "OK" : "--", c.accelBias[0], c.accelBias[1], c.accelBias[2]);
+  out.printf("             scale    : %.4f %.4f %.4f\n",
+             c.accelScale[0], c.accelScale[1], c.accelScale[2]);
+  {
+    const float gz = c.levelGravity[2];
+    const float tilt = (gz > -1.0f && gz < 1.0f) ? acosf(gz) * 57.29578f : 0.0f;
+    out.printf("Level   [%s] gravity  : %+.4f %+.4f %+.4f  (board tilt %.2f deg)\n",
+               (c.flags & CAL_LEVEL) ? "OK" : "--",
+               c.levelGravity[0], c.levelGravity[1], c.levelGravity[2], tilt);
+  }
+  out.printf("Mag     [%s] offset uT: %+.2f %+.2f %+.2f\n",
+             (c.flags & CAL_MAG) ? "OK" : "--", c.magOffset[0], c.magOffset[1], c.magOffset[2]);
+  out.printf("             scale    : %.4f %.4f %.4f\n", c.magScale[0], c.magScale[1], c.magScale[2]);
+  out.printf("             field %.1f uT, fit error %.2f %%\n", c.magFieldStrength, c.magFitErrorPct);
+  out.printf("Battery [%s] scale    : %.4f\n", (c.flags & CAL_BATTERY) ? "OK" : "--", c.batteryScale);
+  out.println(F("----------------------------"));
+}
+
+}  // namespace fc
