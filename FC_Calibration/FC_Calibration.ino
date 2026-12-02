@@ -769,7 +769,7 @@ void gyroScaleCheck() {
   Serial.println(F("\n[9] GYRO SCALE CHECK"));
   Serial.println(F("Put the quad flat on the table, pushed against a straight edge (box, book, wall)."));
   Serial.println(F("Press Enter and DON'T MOVE IT until '>>> Now turn' appears (2 s). Then SLOWLY turn"));
-  Serial.println(F("it exactly one full turn (360 deg) flat on the table, either direction, over ~5 s."));
+  Serial.println(F("it exactly one full turn (360 deg) flat on the table, ONE direction only, over ~5 s."));
   Serial.println(F("Push it back against the same edge and press Enter. (q = cancel)"));
   oledShow("Gyro scale check", "Enter, still 2 s,", "turn 360 deg,", "Enter");
   if (!waitForEnter()) return;
@@ -796,12 +796,14 @@ void gyroScaleCheck() {
   setRGB(false, false, true);
   flushInput();
 
-  float angleZ = 0, maxRate = 0;
+  // Integrate all three axes (after board alignment) so a mismatch between
+  // gyro and accel axes shows up as the turn landing on X or Y instead of Z.
+  float angle[3] = {0, 0, 0}, peak[3] = {0, 0, 0};
   uint32_t lastUs = micros(), n = 0, lastPrint = millis();
   while (!Serial.available()) {
     if (millis() - lastPrint >= 500) {
       lastPrint = millis();
-      Serial.printf("  angle so far: %+7.1f deg\n", angleZ);
+      Serial.printf("  angle so far  X %+7.1f  Y %+7.1f  Z %+7.1f deg\n", angle[0], angle[1], angle[2]);
     }
     float av[3], gv[3];
     if (!readImu6(av, gv)) continue;
@@ -809,39 +811,58 @@ void gyroScaleCheck() {
     const float dt = (nowUs - lastUs) * 1e-6f;
     lastUs = nowUs;
     for (int i = 0; i < 3; i++) gv[i] -= bias[i];
-    const float rawMax = fmaxf(fabsf(gv[0] + bias[0]), fmaxf(fabsf(gv[1] + bias[1]), fabsf(gv[2] + bias[2])));
-    if (rawMax > maxRate) maxRate = rawMax;
     applyBoardAlignment(gv);
-    angleZ += gv[2] * dt;
+    for (int i = 0; i < 3; i++) {
+      angle[i] += gv[i] * dt;
+      if (fabsf(gv[i]) > peak[i]) peak[i] = fabsf(gv[i]);
+    }
     n++;
   }
   flushInput();
   setRGB(false, false, false);
 
-  const float measured = fabsf(angleZ);
-  const float ratio = measured / 360.0f;
-  Serial.printf("Integrated rotation: %+.1f deg over %lu samples (expected 360)\n", angleZ, (unsigned long)n);
-  Serial.printf("Ratio measured/actual: %.2f   peak reported rate: %.0f dps\n", ratio, maxRate);
-  if (maxRate > 1900.0f) {
+  Serial.printf("Integrated over %lu samples (frame axes, Z = up):\n", (unsigned long)n);
+  Serial.printf("  X %+8.1f deg  (peak %4.0f dps)\n", angle[0], peak[0]);
+  Serial.printf("  Y %+8.1f deg  (peak %4.0f dps)\n", angle[1], peak[1]);
+  Serial.printf("  Z %+8.1f deg  (peak %4.0f dps)   <- should be about +/-360\n", angle[2], peak[2]);
+
+  int best = 0;
+  for (int i = 1; i < 3; i++) {
+    if (fabsf(angle[i]) > fabsf(angle[best])) best = i;
+  }
+  const char* axisName = "XYZ";
+  const float ratio = fabsf(angle[best]) / 360.0f;
+  const float maxPeak = fmaxf(peak[0], fmaxf(peak[1], peak[2]));
+  if (maxPeak > 1900.0f) {
     Serial.println(F("Peak rate hit the top of the range: the sensor saturated. Turn more slowly and repeat."));
   }
-  if (ratio > 0.95f && ratio < 1.05f) {
-    Serial.println(F(">> Gyro scale OK."));
+  if (fabsf(angle[best]) < 90.0f) {
+    Serial.println(F(">> No axis integrated anywhere near 360 deg. The gyro is not tracking rotation."));
+    oledShow("Gyro: no axis", "tracked the turn");
+    setRGB(true, false, false);
+  } else if (best != 2) {
+    Serial.printf(">> The turn landed on gyro %c, not Z: gyro axes don't match accel axes.\n", axisName[best]);
+    Serial.printf("   Scale on that axis: %.2fx\n", ratio);
+    oledShow("Gyro axes", "MISMATCH", "see Serial");
+    setRGB(true, false, false);
+  } else if (ratio > 0.95f && ratio < 1.05f) {
+    Serial.println(F(">> Gyro axes and scale OK."));
     oledShow("Gyro scale OK");
     setRGB(false, true, false);
     return;
-  }
-  Serial.printf(">> Gyro reads %.2fx the real rotation.\n", ratio);
-  const float ranges[] = {1000, 500, 250, 125};
-  for (float r : ranges) {
-    const float expected = 2000.0f / r;
-    if (fabsf(ratio - expected) < 0.1f * expected) {
-      Serial.printf("   That matches the module running at +/-%.0f dps while the library assumes +/-2000 dps.\n", r);
+  } else {
+    Serial.printf(">> Turn is on Z (correct axis) but reads %.2fx the real rotation.\n", ratio);
+    const float ranges[] = {1000, 500, 250, 125};
+    for (float r : ranges) {
+      const float expected = 2000.0f / r;
+      if (fabsf(ratio - expected) < 0.1f * expected) {
+        Serial.printf("   That matches the module running at +/-%.0f dps while the library assumes +/-2000 dps.\n", r);
+      }
     }
+    oledShow("Gyro scale WRONG", "see Serial");
+    setRGB(true, false, false);
   }
-  Serial.println(F("   Paste this output back so the fix can be confirmed."));
-  oledShow("Gyro scale WRONG", "see Serial");
-  setRGB(true, false, false);
+  Serial.println(F("   Paste this output back."));
 }
 
 // =====================================================================
