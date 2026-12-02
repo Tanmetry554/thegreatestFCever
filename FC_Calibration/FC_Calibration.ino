@@ -768,9 +768,9 @@ void gyroScaleCheck() {
   if (!requireImu()) return;
   Serial.println(F("\n[9] GYRO SCALE CHECK"));
   Serial.println(F("Put the quad flat on the table, pushed against a straight edge (box, book, wall)."));
-  Serial.println(F("Press Enter, keep it still for 2 s, then SLOWLY turn it exactly one full turn"));
-  Serial.println(F("(360 deg) flat on the table, either direction, over ~5 s. Push it back against"));
-  Serial.println(F("the same edge and press Enter. (q = cancel)"));
+  Serial.println(F("Press Enter and DON'T MOVE IT until '>>> Now turn' appears (2 s). Then SLOWLY turn"));
+  Serial.println(F("it exactly one full turn (360 deg) flat on the table, either direction, over ~5 s."));
+  Serial.println(F("Push it back against the same edge and press Enter. (q = cancel)"));
   oledShow("Gyro scale check", "Enter, still 2 s,", "turn 360 deg,", "Enter");
   if (!waitForEnter()) return;
 
@@ -781,12 +781,15 @@ void gyroScaleCheck() {
     fail("Too few IMU reads");
     return;
   }
-  if (a.maxStd() > STILL_ACCEL_STD_G) {
-    fail("Moved during bias measurement");
+  Serial.printf("Gyro noise at rest (1 sigma): %.2f %.2f %.2f dps\n", g.stddev(0), g.stddev(1), g.stddev(2));
+  // A flat turn on a table barely changes the accelerometer, so the gyro must be checked too.
+  if (a.maxStd() > STILL_ACCEL_STD_G || g.maxStd() > STILL_GYRO_STD_DPS) {
+    fail("Moved before '>>> Now turn'. Retry.");
     return;
   }
   float bias[3];
   g.meanTo(bias);
+  Serial.printf("Bias: %+.2f %+.2f %+.2f dps\n", bias[0], bias[1], bias[2]);
 
   Serial.println(F(">>> Now turn it one full turn, then press Enter. <<<"));
   oledShow("TURN 360 deg", "then Enter");
@@ -794,8 +797,12 @@ void gyroScaleCheck() {
   flushInput();
 
   float angleZ = 0, maxRate = 0;
-  uint32_t lastUs = micros(), n = 0;
+  uint32_t lastUs = micros(), n = 0, lastPrint = millis();
   while (!Serial.available()) {
+    if (millis() - lastPrint >= 500) {
+      lastPrint = millis();
+      Serial.printf("  angle so far: %+7.1f deg\n", angleZ);
+    }
     float av[3], gv[3];
     if (!readImu6(av, gv)) continue;
     const uint32_t nowUs = micros();
