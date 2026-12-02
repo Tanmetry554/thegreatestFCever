@@ -36,7 +36,7 @@ The same EEPROM record is read by both sketches through `FC_Common.h`. If you ev
 
 | Problem in the original | Fix |
 |---|---|
-| **Madgwick integrated with a fixed 1/1000 s.** `ahrsFilter.begin(1000)` assumes exactly 1 kHz. If the real I2C read rate is lower (likely at 400 kHz, or whenever the 25 ms OLED refresh stalls the loop), every gyro step is scaled wrong and attitude lags or overshoots. | `FC_Madgwick.h` takes the measured dt each update. Verified: 90 dps for 1 s with jittered dt integrates to 90.00°. |
+| **Madgwick integrated with a fixed 1/1000 s.** `ahrsFilter.begin(1000)` assumes exactly 1 kHz. The module actually delivers ~45 Hz through `get9dofData()` (see below), so every gyro step was integrated about 20x too small. | `FC_Madgwick.h` takes the measured dt each update. Verified: 90 dps for 1 s with jittered dt integrates to 90.00°. |
 | **Motors spun up automatically 3 s after power-on.** Plug in a LiPo with props on and they spin. | Command + `y` confirmation. Start is refused with no LiPo, ESCs armed less than 3 s, frame tilted >30°, or frame moving. `AUTO_START_MOTOR_TEST` brings the old behaviour back if you really want it. |
 | No way to stop a test. | Any serial key stops it. It also auto-aborts on gyro >150 dps, tilt change >20°, battery <9.6 V for 500 ms, or IMU lost. |
 | Mag fused raw. An uncalibrated mag makes yaw meaningless and pulls roll/pitch too. The F330 bottom plate is the PDB, so motor current sits right under the sensor. | Mag is used only when calibrated, only when \|m\| is within 25% of the calibrated field, and not while motors spin (`USE_MAG_WHILE_MOTORS`). |
@@ -44,7 +44,7 @@ The same EEPROM record is read by both sketches through `FC_Common.h`. If you ev
 | Baro reference tracking ran during motor tests too. | Only when motors are idle. It still hides slow real height changes under 0.5 m, which is fine on a bench and wrong in flight. |
 | Battery pin used `INPUT`. Teensy 4 pins have a keeper circuit that skews high-impedance analog sources (your divider is ~8.7 kΩ). | `INPUT_DISABLE`, hardware averaging, EMA filter, calibration scale. |
 | "USB only ≈ 5 V" LED branch. With USB only the divider sees 0 V, not 5 V, because it hangs off LiPo+. It worked by accident. | Explicit "no LiPo" state below 5 V. ESC arming timer starts when the LiPo appears. |
-| DShot timing on `millis()` (±1 ms jitter). | `micros()`-based 1 kHz, and zero frames keep flowing during the blocking gyro cal so ESCs stay armed. |
+| DShot timing on `millis()` (±1 ms jitter). | `micros()`-based, and zero frames keep flowing during the blocking gyro cal so ESCs stay armed. Because each IMU read blocks for ~10 ms, DShot frames actually go out ~80-90 times per second, not 1 kHz. |
 | IMU loop rate shown as an EMA of 1/dt. | Real successful reads per second, worst read time, error count, worst loop time. |
 | Serial prints could stall the loop if the monitor stops reading. | Prints only if `availableForWrite()` has room. |
 
@@ -85,5 +85,26 @@ If the board's X isn't the quad's nose, set `BOARD_YAW_DEG`. If the mag's axes d
 
 - 100 nF capacitor from pin 23 to GND at the divider. Cheap and quiets the battery reading.
 - Get the magnetometer away from the F330 PDB/bottom plate (a small mast). Expect the mag to be useless near battery leads under load.
-- For the real flight controller later: I2C IMU polling at ~1 kHz works for an angle-mode F330, but SPI with the BMI323 data-ready
-  interrupt is the standard approach and removes jitter.
+- For the real flight controller later, see the IMU rate limit below. This module is not fast enough for flight stabilisation as it stands.
+
+## IMU rate limit (DFRobot SEN0694 library)
+
+The DFRobot library calls `delay(10)` inside **every** I2C register read ("Allow firmware time to read sensor data").
+The module has its own microcontroller between the sensors and the bus, and the delay gives it time to fetch the data.
+
+| Call | I2C reads | Time | Max rate |
+|---|---|---|---|
+| `get6dofData()` (accel + gyro) | 1 | ~10 ms | ~90-95 Hz |
+| `get9dofData()` (+ mag) | 2 | ~20 ms | ~45 Hz |
+
+Raising the I2C clock to 1 MHz doesn't change this; the delay dominates. What the code does about it:
+- FC_SensorTest reads accel/gyro with `get6dofData()` and fetches the mag on every 5th sample, so it gets ~80 Hz.
+- FC_Calibration samples accel/gyro with `get6dofData()` and needs at least 30 reads per capture.
+- The loop blocks ~10 ms per IMU read, so DShot, battery, baro and serial all run at that pace too.
+
+That's fine for bench testing and calibration. It is **not** enough for a quadcopter attitude loop (typically 500 Hz to 8 kHz, with
+low latency). Options for the flight code, best first:
+1. Use a raw IMU breakout on SPI (e.g. a bare BMI323, BMI088 or ICM-42688-P) with its data-ready interrupt.
+2. Try the module's UART mode, but check that library path for delays first.
+3. Experimentally reduce that `delay(10)` in your copy of the library. It may return stale or corrupted data, because the
+   delay exists for the module's firmware. Verify with the live check before trusting it.

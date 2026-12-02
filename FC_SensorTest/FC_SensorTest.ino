@@ -66,7 +66,7 @@ constexpr float    AHRS_BETA_STARTUP    = 2.0f;   // fast convergence right afte
 constexpr uint32_t AHRS_STARTUP_MS      = 3000;
 
 // Gyro bias at boot
-constexpr uint32_t GYRO_BOOT_CAL_MS   = 1500;
+constexpr uint32_t GYRO_BOOT_CAL_MS   = 2000;
 constexpr float    GYRO_STILL_STD_DPS = 1.0f;
 constexpr float    ACCEL_STILL_STD_G  = 0.02f;
 
@@ -78,7 +78,8 @@ constexpr bool     BARO_BENCH_DRIFT_TRACKING = true;   // hides slow real height
 constexpr float    REF_TRACK_ALPHA           = 0.002f;
 
 // Scheduling
-constexpr uint32_t IMU_PERIOD_US     = 1000;
+constexpr uint32_t IMU_PERIOD_US     = 1000;   // asks for 1 kHz; the library delivers ~80-90 Hz (see readImu6)
+constexpr uint8_t  MAG_EVERY_N       = 5;      // full 9-DOF read on every 5th sample (mag ~16 Hz)
 constexpr uint32_t DSHOT_PERIOD_US   = 1000;
 constexpr uint32_t BATTERY_PERIOD_MS = 100;
 constexpr uint32_t BARO_PERIOD_MS    = 20;
@@ -246,6 +247,16 @@ bool readImuRaw(float a[3], float g[3], float m[3]) {
   return true;
 }
 
+// Accel + gyro only. The DFRobot library has a delay(10) inside EVERY I2C
+// register read, so this takes ~10 ms and get9dofData() (two reads) ~20 ms.
+// That caps this module at ~90 Hz accel/gyro, whatever the loop asks for.
+bool readImu6(float a[3], float g[3]) {
+  if (!imu.get6dofData(&rawAccel, &rawGyro)) return false;
+  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
+  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
+  return true;
+}
+
 bool initImu() {
   Wire.begin();
   Wire.setClock(400000);
@@ -297,8 +308,8 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
     if (micros() - lastUs < IMU_PERIOD_US) continue;
     lastUs = micros();
 
-    float a[3], g[3], m[3];
-    if (!readImuRaw(a, g, m)) continue;
+    float a[3], g[3];
+    if (!readImu6(a, g)) continue;
     n++;
     for (int i = 0; i < 3; i++) {
       const double d = g[i] - mean[i];
@@ -311,7 +322,7 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
     aM2 += d * (an - aMean);
   }
 
-  if (n < 200) return false;
+  if (n < 30) return false;  // ~90 reads/s is all the library delivers
   for (int i = 0; i < 3; i++) {
     if (sqrt(m2[i] / (n - 1)) > GYRO_STILL_STD_DPS) return false;
   }
@@ -344,9 +355,24 @@ void resetAhrs() {
 }
 
 void updateImu(uint32_t nowUs) {
+  static uint8_t sampleCount = 0;
+  static float lastRawMag[3] = {0, 0, 0};
+  static bool haveMag = false;
+
   const uint32_t t0 = micros();
   float a[3], g[3], m[3];
-  const bool ok = readImuRaw(a, g, m);
+  bool ok;
+  if (sampleCount % MAG_EVERY_N == 0) {
+    ok = readImuRaw(a, g, m);
+    if (ok) {
+      memcpy(lastRawMag, m, sizeof(m));
+      haveMag = true;
+    }
+  } else {
+    ok = readImu6(a, g);
+  }
+  sampleCount++;
+  memcpy(m, lastRawMag, sizeof(m));
   imuS.readUs = micros() - t0;
   if (imuS.readUs > imuS.readUsMaxWindow) imuS.readUsMaxWindow = imuS.readUs;
 
@@ -360,7 +386,7 @@ void updateImu(uint32_t nowUs) {
 
   float dt = (nowUs - imuS.lastTickUs) * 1e-6f;
   imuS.lastTickUs = nowUs;
-  if (dt <= 0.0f || dt > 0.05f) dt = IMU_PERIOD_US * 1e-6f;  // skip absurd steps after a stall
+  if (dt <= 0.0f || dt > 0.1f) dt = 0.012f;  // skip absurd steps after a long stall
 
   corr.accel(a);
   corr.gyro(g);
@@ -370,11 +396,11 @@ void updateImu(uint32_t nowUs) {
   memcpy(imuS.mag, m, sizeof(m));
 
   const float gn = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
-  imuS.gyroNormFilt += 0.05f * (gn - imuS.gyroNormFilt);  // ~8 Hz at 1 kHz
+  imuS.gyroNormFilt += (dt / (0.05f + dt)) * (gn - imuS.gyroNormFilt);  // ~3 Hz low-pass, rate-independent
 
   if (millis() - imuS.ahrsStartMs > AHRS_STARTUP_MS) ahrs.setBeta(AHRS_BETA);
 
-  bool useMag = USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
+  bool useMag = haveMag && USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
   if (useMag) {
     const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     const float ref = corr.data().magFieldStrength;
@@ -484,10 +510,11 @@ void setMessage(const char* msg) {
   mt.message[sizeof(mt.message) - 1] = '\0';
 }
 
-void abortTest(const char* reason) {
+// `now` must be the same clock reading the caller compares against later.
+void abortTest(const char* reason, uint32_t now) {
   stopAllMotors();
   mt.mode = TestMode::IDLE;
-  mt.lastAbortMs = millis();
+  mt.lastAbortMs = now;
   setMessage(reason);
   Serial.printf("\n*** MOTORS STOPPED: %s ***\n", reason);
 }
@@ -504,8 +531,8 @@ void beginRunning(uint32_t now) {
   Serial.printf("\n>>> RUNNING: %s. Send any key to stop. <<<\n", mt.label);
 }
 
-void requestTest(const MotorPhase* seq, uint8_t count, const char* label) {
-  const char* why = startBlocker(millis());
+void requestTest(const MotorPhase* seq, uint8_t count, const char* label, uint32_t now) {
+  const char* why = startBlocker(now);
   if (why) {
     Serial.printf("Cannot start motor test: %s\n", why);
     setMessage(why);
@@ -515,7 +542,7 @@ void requestTest(const MotorPhase* seq, uint8_t count, const char* label) {
   mt.count = count;
   mt.label = label;
   mt.mode = TestMode::CONFIRM;
-  mt.confirmStartMs = millis();
+  mt.confirmStartMs = now;
   setMessage("Send y to confirm");
   Serial.printf("\n%s requested.\nPROPELLERS REMOVED? Send y within 10 s to start, anything else cancels.\n", label);
 }
@@ -572,7 +599,7 @@ void updateMotorTest(uint32_t now) {
 
   const char* reason = safetyCheck(now);
   if (reason) {
-    abortTest(reason);
+    abortTest(reason, now);
     return;
   }
 
@@ -615,7 +642,7 @@ void handleSerial(uint32_t now) {
     if (mt.mode == TestMode::RUNNING) {
       // Ignore the newline that trails the 'y' that started the test.
       if ((c == '\r' || c == '\n') && now - mt.runStartMs < 300) continue;
-      abortTest("Stopped by user");
+      abortTest("Stopped by user", now);
       while (Serial.available()) Serial.read();
       return;
     }
@@ -642,18 +669,18 @@ void handleSerial(uint32_t now) {
 
     switch (c) {
       case 't': case 'T':
-        requestTest(SEQ_FULL, sizeof(SEQ_FULL) / sizeof(SEQ_FULL[0]), "Full motor test");
+        requestTest(SEQ_FULL, sizeof(SEQ_FULL) / sizeof(SEQ_FULL[0]), "Full motor test", now);
         break;
       case '1': case '2': case '3': case '4': {
         static char label[16];
         const int idx = c - '1';
         seqSingle[0] = {(uint8_t)(1 << idx), SINGLE_MOTOR_COMMAND, 1000, 2000, 300, 500};
         snprintf(label, sizeof(label), "Motor %d test", idx + 1);
-        requestTest(seqSingle, 1, label);
+        requestTest(seqSingle, 1, label, now);
         break;
       }
       case 'a': case 'A':
-        requestTest(SEQ_SWEEP, 1, "All-motor sweep");
+        requestTest(SEQ_SWEEP, 1, "All-motor sweep", now);
         break;
       case 'g': case 'G':
         if (imuS.available) {
@@ -916,7 +943,7 @@ void loop() {
   lastLoopUs = nowUs;
   if (loopUs > loopUsMaxWindow) loopUsMaxWindow = loopUs;
 
-  // 1 kHz IMU + AHRS
+  // IMU + AHRS (as fast as the library allows, ~80-90 Hz)
   if (imuS.available && nowUs - imuS.lastTickUs >= IMU_PERIOD_US) {
     updateImu(nowUs);
   }

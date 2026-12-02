@@ -38,6 +38,8 @@ constexpr float STILL_GYRO_STD_DPS = 1.0f;    // max gyro noise (1 sigma) to cou
 constexpr float STILL_ACCEL_STD_G  = 0.02f;   // max accel noise (1 sigma) to count as "still"
 
 constexpr uint32_t GYRO_SAMPLE_MS  = 3000;
+// The module delivers ~90 accel/gyro reads per second over I2C (library limit).
+constexpr uint32_t MIN_SAMPLES     = 30;
 constexpr uint32_t ACCEL_SAMPLE_MS = 2000;
 constexpr uint32_t LEVEL_SAMPLE_MS = 2000;
 
@@ -131,23 +133,32 @@ bool readImuRaw(float a[3], float g[3], float m[3]) {
   return true;
 }
 
-// Samples raw IMU data at ~1 kHz for `ms` milliseconds.
-bool sampleImu(uint32_t ms, Welford3& a, Welford3& g, Welford3& m) {
+// Accel + gyro only. The DFRobot library has a delay(10) inside every I2C
+// register read, so this takes ~10 ms; get9dofData() does two reads (~20 ms).
+bool readImu6(float a[3], float g[3]) {
+  if (!imu.get6dofData(&rawAccel, &rawGyro)) return false;
+  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
+  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
+  return true;
+}
+
+// Samples raw accel + gyro as fast as the library allows (~90 Hz) for `ms`.
+bool sampleImu(uint32_t ms, Welford3& a, Welford3& g) {
   a.reset();
   g.reset();
-  m.reset();
+  uint32_t attempts = 0;
   const uint32_t start = millis();
-  uint32_t lastUs = micros();
   while (millis() - start < ms) {
-    if (micros() - lastUs < 1000) continue;
-    lastUs = micros();
-    float av[3], gv[3], mv[3];
-    if (!readImuRaw(av, gv, mv)) continue;
+    float av[3], gv[3];
+    attempts++;
+    if (!readImu6(av, gv)) continue;
     a.add(av);
     g.add(gv);
-    m.add(mv);
   }
-  return a.n >= 100;
+  const float seconds = ms / 1000.0f;
+  Serial.printf("IMU: %lu good reads of %lu attempts in %.1f s (%.0f Hz)\n",
+                (unsigned long)a.n, (unsigned long)attempts, seconds, a.n / seconds);
+  return a.n >= MIN_SAMPLES;
 }
 
 bool isStill(const Welford3& a, const Welford3& g) {
@@ -237,9 +248,9 @@ void calibrateGyro() {
   delay(1000);  // let hand-induced vibration die out
   setRGB(false, false, true);
   oledShow("Gyro: sampling...", "DON'T TOUCH");
-  Welford3 a, g, m;
-  if (!sampleImu(GYRO_SAMPLE_MS, a, g, m)) {
-    fail("IMU read error");
+  Welford3 a, g;
+  if (!sampleImu(GYRO_SAMPLE_MS, a, g)) {
+    fail("Too few IMU reads");
     return;
   }
   Serial.printf("Gyro std: %.3f %.3f %.3f dps, accel std: %.4f g\n",
@@ -298,9 +309,9 @@ void calibrateAccel() {
 
     delay(500);
     setRGB(false, false, true);
-    Welford3 a, g, m;
-    if (!sampleImu(ACCEL_SAMPLE_MS, a, g, m)) {
-      fail("IMU read error");
+    Welford3 a, g;
+    if (!sampleImu(ACCEL_SAMPLE_MS, a, g)) {
+      fail("Too few IMU reads");
       continue;
     }
     setRGB(false, false, false);
@@ -385,9 +396,9 @@ void calibrateLevel() {
 
   delay(1000);
   setRGB(false, false, true);
-  Welford3 a, g, m;
-  if (!sampleImu(LEVEL_SAMPLE_MS, a, g, m)) {
-    fail("IMU read error");
+  Welford3 a, g;
+  if (!sampleImu(LEVEL_SAMPLE_MS, a, g)) {
+    fail("Too few IMU reads");
     return;
   }
   if (!isStill(a, g)) {
