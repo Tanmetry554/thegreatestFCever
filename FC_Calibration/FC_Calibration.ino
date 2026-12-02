@@ -80,6 +80,16 @@ static float magSamples[MAG_MAX_SAMPLES][3];  // 36 KB, fine on Teensy 4.1
 // =====================================================================
 // SMALL HELPERS
 // =====================================================================
+// Result of one wait setting in the menu 11 speed test. Defined up here because the
+// Arduino IDE inserts auto-generated function prototypes above the first function,
+// and a prototype returning this type needs the type to exist already.
+struct SpeedResult {
+  uint32_t waitUs;
+  float readsPerS, freshPerS, failPct;
+  uint32_t bad;
+  float accelMean, accelStd, gyroStd, magMean;
+};
+
 struct Welford3 {
   double mean[3];
   double m2[3];
@@ -1112,13 +1122,6 @@ void gyroAxisMapping() {
 // =====================================================================
 // 11. IMU READ SPEED TEST (diagnostic, nothing is saved)
 // =====================================================================
-struct SpeedResult {
-  uint32_t waitUs;
-  float readsPerS, freshPerS, failPct;
-  uint32_t bad;
-  float accelMean, accelStd, gyroStd, magMean;
-};
-
 SpeedResult runSpeedStep(uint32_t waitUs, uint32_t ms) {
   fastImu.setWaitUs(waitUs);
   SpeedResult r = {waitUs, 0, 0, 0, 0, 0, 0, 0, 0};
