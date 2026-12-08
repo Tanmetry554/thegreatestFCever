@@ -147,3 +147,14 @@ Practical notes:
 - Real FCs cover the baro with open-cell foam to block prop wash and light, and keep it out of direct airflow.
 - With motors running, vibration reaches the accelerometer; if the fused altitude wanders under throttle, increase
   the IMU's isolation (soft mount) before lowering τ.
+
+## LSM6DSO (new primary IMU) bring-up
+
+SmartElex LSM6DSO breakout on SPI, shared with the DPS310:
+3V3 → 3.3V, GND → GND, SCL → 13, SDA → 11, SDO → 12, **CS → 34**, **INT1 → 22** (no pull-up).
+Board prep: cut the `0x6B/0x6A` jumper (required: it ties SDO to 3.3V) and the `I2C` pull-up jumper (recommended).
+
+`FC_LSM6DSO_Test` is a standalone check: WHO_AM_I (0x6C) with a diagnosis if it fails, the fastest reliable
+SPI clock (10/4/1 MHz), configuration write + read-back, and 1.66 kHz data-ready sampling on INT1 with
+rate / missed samples / interval jitter / gyro noise / accel / temperature printed every second.
+Config: gyro and accel 1.66 kHz, ±2000 dps, ±16 g, gyro LPF1 ~221 Hz, BDU on, I2C/I3C off, pulsed data-ready.
