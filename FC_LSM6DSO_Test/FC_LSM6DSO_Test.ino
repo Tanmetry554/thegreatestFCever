@@ -119,17 +119,91 @@ void halt(const char* msg) {
   }
 }
 
-void diagnoseWhoAmI(uint8_t v) {
+// ---------------------------------------------------------------------
+// Wiring diagnostics (run before the SPI peripheral owns the pins)
+// ---------------------------------------------------------------------
+constexpr uint8_t PIN_SPI_MOSI = 11;
+constexpr uint8_t PIN_SPI_MISO = 12;
+constexpr uint8_t PIN_SPI_SCK  = 13;
+
+// With every chip deselected nothing should drive MISO, so it must follow the
+// Teensy's own weak pull-up and pull-down. Returns 0 = OK (floating),
+// 1 = stuck low (shorted to GND), 2 = stuck high (tied to 3.3V / driven).
+int misoLineTest() {
+  digitalWrite(PIN_IMU_CS, HIGH);
+  digitalWrite(PIN_BARO_CS, HIGH);
+  pinMode(PIN_SPI_MISO, INPUT_PULLUP);
+  delay(2);
+  const int withPullUp = digitalRead(PIN_SPI_MISO);
+  pinMode(PIN_SPI_MISO, INPUT_PULLDOWN);
+  delay(2);
+  const int withPullDown = digitalRead(PIN_SPI_MISO);
+  pinMode(PIN_SPI_MISO, INPUT);
+  if (withPullUp == LOW) return 1;
+  if (withPullDown == HIGH) return 2;
+  return 0;
+}
+
+// Slow bit-banged SPI read (mode 3) on any pins, used to find swapped wires.
+uint8_t bitBangRead(uint8_t sck, uint8_t mosi, uint8_t reg) {
+  pinMode(sck, OUTPUT);
+  pinMode(mosi, OUTPUT);
+  pinMode(PIN_SPI_MISO, INPUT);
+  digitalWrite(sck, HIGH);  // mode 3: clock idles high
+  digitalWrite(PIN_IMU_CS, LOW);
+  delayMicroseconds(5);
+  const uint8_t cmd = 0x80 | reg;
+  for (int i = 7; i >= 0; i--) {  // address byte
+    digitalWrite(sck, LOW);
+    digitalWrite(mosi, (cmd >> i) & 1);
+    delayMicroseconds(5);
+    digitalWrite(sck, HIGH);
+    delayMicroseconds(5);
+  }
+  uint8_t v = 0;
+  for (int i = 7; i >= 0; i--) {  // data byte: chip changes SDO on the falling edge
+    digitalWrite(sck, LOW);
+    delayMicroseconds(5);
+    digitalWrite(sck, HIGH);
+    delayMicroseconds(2);
+    v |= (digitalRead(PIN_SPI_MISO) ? 1 : 0) << i;
+    delayMicroseconds(3);
+  }
+  digitalWrite(PIN_IMU_CS, HIGH);
+  return v;
+}
+
+void diagnoseWhoAmI(uint8_t v, int lineState) {
   Serial.printf("WHO_AM_I read 0x%02X, expected 0x%02X.\n", v, WHO_AM_I_VALUE);
-  if (v == 0xFF) {
-    Serial.println(F("0xFF = the data line (SDO) is stuck high. Most likely the 0x6B/0x6A jumper is"));
-    Serial.println(F("not fully cut (it ties SDO to 3.3V). Also check SDO -> pin 12."));
-  } else if (v == 0x00) {
-    Serial.println(F("0x00 = no answer. Check 3V3/GND, CS -> 34, SCL -> 13, SDA -> 11, SDO -> 12,"));
-    Serial.println(F("and that the board's power LED is on."));
+  if (lineState == 1) {
+    Serial.println(F("The data line (SDO -> pin 12) is shorted to GND. Most likely the middle pad of the"));
+    Serial.println(F("0x6B/0x6A jumper is bridged to the 0x6A side (GND). Clean the gap between those"));
+    Serial.println(F("two pads; SDO <-> GND must read open on a multimeter."));
+    return;
+  }
+  if (lineState == 2 && v == 0xFF) {
+    Serial.println(F("The data line (SDO -> pin 12) is held high. Either the 0x6B side of the address"));
+    Serial.println(F("jumper isn't fully cut (SDO <-> 3V3 must read open), or the chip isn't answering"));
+    Serial.println(F("and a pull-up elsewhere on the bus (e.g. the DPS310 board) holds the line high."));
+  }
+
+  // The line is free, so the chip just isn't answering. Try bit-banged reads
+  // with normal and swapped clock/data wiring.
+  SPI.end();
+  const uint8_t normal  = bitBangRead(PIN_SPI_SCK, PIN_SPI_MOSI, REG_WHO_AM_I);
+  const uint8_t swapped = bitBangRead(PIN_SPI_MOSI, PIN_SPI_SCK, REG_WHO_AM_I);
+  Serial.printf("Slow test reads: normal wiring 0x%02X, SCL/SDA swapped 0x%02X\n", normal, swapped);
+  if (swapped == WHO_AM_I_VALUE) {
+    Serial.println(F("The chip answers with clock and data SWAPPED: the board's SCL wire is on pin 11"));
+    Serial.println(F("and SDA on pin 13. Swap them: SCL -> 13, SDA -> 11."));
+  } else if (normal == WHO_AM_I_VALUE) {
+    Serial.println(F("The chip answers slowly with the correct wiring, but not at full SPI speed."));
+    Serial.println(F("Likely long/loose wires or a weak joint on SCL. Paste this output back."));
   } else {
-    Serial.println(F("Some other value = garbled data. Check for a loose wire or swapped SDA/SDO,"));
-    Serial.println(F("and keep the SPI wires short."));
+    Serial.println(F("The chip doesn't answer with either wiring, so it isn't seeing the messages."));
+    Serial.println(F("Check with a multimeter: Teensy 34 <-> CS, 13 <-> SCL, 11 <-> SDA, 12 <-> SDO"));
+    Serial.println(F("(each should beep), resolder the header joints, and measure ~3.3V between the"));
+    Serial.println(F("board's 3V3 and GND pins while powered."));
   }
 }
 
@@ -196,15 +270,26 @@ void setup() {
   pinMode(PIN_IMU_CS, OUTPUT);
   digitalWrite(PIN_IMU_CS, HIGH);
   pinMode(PIN_IMU_INT1, INPUT);     // no pull-up: INT1 must be low at power-up
-  SPI.begin();
   delay(50);                        // datasheet turn-on time: 35 ms
+
+  // 0) Line checks before the SPI peripheral takes the pins
+  if (digitalRead(PIN_IMU_INT1) == HIGH) {
+    Serial.println(F("Note: INT1 (pin 22) is HIGH at start-up. The datasheet needs it low or floating at"));
+    Serial.println(F("power-on; check nothing pulls pin 22 up."));
+  }
+  const int lineState = misoLineTest();
+  Serial.printf("Data line (SDO -> 12) with chip deselected: %s\n",
+                lineState == 0   ? "free (OK)"
+                : lineState == 1 ? "STUCK LOW (shorted to GND?)"
+                                 : "held high (fine if another board on the bus has a pull-up)");
+  SPI.begin();
 
   // 1) Talk to it at a safe 1 MHz first
   spiHz = 1000000;
   const uint8_t id = imuRead8(REG_WHO_AM_I);
   if (id != WHO_AM_I_VALUE) {
-    diagnoseWhoAmI(id);
-    halt("fix the wiring/jumper above and reset");
+    diagnoseWhoAmI(id, lineState);
+    halt("fix the problem above and reset");
   }
   Serial.println(F("WHO_AM_I = 0x6C at 1 MHz: chip found."));
 
