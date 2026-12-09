@@ -122,9 +122,9 @@ void halt(const char* msg) {
 // ---------------------------------------------------------------------
 // Wiring diagnostics (run before the SPI peripheral owns the pins)
 // ---------------------------------------------------------------------
-constexpr uint8_t PIN_SPI_MOSI = 11;
-constexpr uint8_t PIN_SPI_MISO = 12;
-constexpr uint8_t PIN_SPI_SCK  = 13;
+constexpr uint8_t DIAG_PIN_MOSI = 11;
+constexpr uint8_t DIAG_PIN_MISO = 12;
+constexpr uint8_t DIAG_PIN_SCK  = 13;
 
 // With every chip deselected nothing should drive MISO, so it must follow the
 // Teensy's own weak pull-up and pull-down. Returns 0 = OK (floating),
@@ -132,13 +132,13 @@ constexpr uint8_t PIN_SPI_SCK  = 13;
 int misoLineTest() {
   digitalWrite(PIN_IMU_CS, HIGH);
   digitalWrite(PIN_BARO_CS, HIGH);
-  pinMode(PIN_SPI_MISO, INPUT_PULLUP);
+  pinMode(DIAG_PIN_MISO, INPUT_PULLUP);
   delay(2);
-  const int withPullUp = digitalRead(PIN_SPI_MISO);
-  pinMode(PIN_SPI_MISO, INPUT_PULLDOWN);
+  const int withPullUp = digitalRead(DIAG_PIN_MISO);
+  pinMode(DIAG_PIN_MISO, INPUT_PULLDOWN);
   delay(2);
-  const int withPullDown = digitalRead(PIN_SPI_MISO);
-  pinMode(PIN_SPI_MISO, INPUT);
+  const int withPullDown = digitalRead(DIAG_PIN_MISO);
+  pinMode(DIAG_PIN_MISO, INPUT);
   if (withPullUp == LOW) return 1;
   if (withPullDown == HIGH) return 2;
   return 0;
@@ -148,7 +148,7 @@ int misoLineTest() {
 uint8_t bitBangRead(uint8_t sck, uint8_t mosi, uint8_t reg) {
   pinMode(sck, OUTPUT);
   pinMode(mosi, OUTPUT);
-  pinMode(PIN_SPI_MISO, INPUT);
+  pinMode(DIAG_PIN_MISO, INPUT);
   digitalWrite(sck, HIGH);  // mode 3: clock idles high
   digitalWrite(PIN_IMU_CS, LOW);
   delayMicroseconds(5);
@@ -166,7 +166,7 @@ uint8_t bitBangRead(uint8_t sck, uint8_t mosi, uint8_t reg) {
     delayMicroseconds(5);
     digitalWrite(sck, HIGH);
     delayMicroseconds(2);
-    v |= (digitalRead(PIN_SPI_MISO) ? 1 : 0) << i;
+    v |= (digitalRead(DIAG_PIN_MISO) ? 1 : 0) << i;
     delayMicroseconds(3);
   }
   digitalWrite(PIN_IMU_CS, HIGH);
@@ -190,8 +190,8 @@ void diagnoseWhoAmI(uint8_t v, int lineState) {
   // The line is free, so the chip just isn't answering. Try bit-banged reads
   // with normal and swapped clock/data wiring.
   SPI.end();
-  const uint8_t normal  = bitBangRead(PIN_SPI_SCK, PIN_SPI_MOSI, REG_WHO_AM_I);
-  const uint8_t swapped = bitBangRead(PIN_SPI_MOSI, PIN_SPI_SCK, REG_WHO_AM_I);
+  const uint8_t normal  = bitBangRead(DIAG_PIN_SCK, DIAG_PIN_MOSI, REG_WHO_AM_I);
+  const uint8_t swapped = bitBangRead(DIAG_PIN_MOSI, DIAG_PIN_SCK, REG_WHO_AM_I);
   Serial.printf("Slow test reads: normal wiring 0x%02X, SCL/SDA swapped 0x%02X\n", normal, swapped);
   if (swapped == WHO_AM_I_VALUE) {
     Serial.println(F("The chip answers with clock and data SWAPPED: the board's SCL wire is on pin 11"));
