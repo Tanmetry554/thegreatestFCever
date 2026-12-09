@@ -45,9 +45,10 @@ constexpr uint8_t PIN_IMU_INT1 = 22;   // LSM6DSO data-ready (no pull-up: must b
 constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
 // SEN0694 operating mode: false = normal, true = high performance.
 constexpr bool    IMU_HIGH_PERFORMANCE = false;
-// Wait between the SEN0694 register request and the read. Measured on this
-// module with a speed test: 7 ms gives ~127 fresh samples/s; 1 ms and below corrupt data.
-constexpr uint32_t MAG_READ_WAIT_US = 7000;
+// Wait between the SEN0694 magnetometer request and the read: the DFRobot
+// library's 10 ms (~95 readings/s). (7 ms was measured for accel/gyro requests,
+// not for the magnetometer, so it isn't used here.)
+constexpr uint32_t MAG_READ_WAIT_US = 10000;
 constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
 
 // =====================================================================

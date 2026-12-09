@@ -148,8 +148,11 @@ struct MagState {
   float raw[3] = {0, 0, 0};  // latest raw SEN0694 magnetometer reading, uT
   uint32_t timeMs = 0;
   uint32_t samplesWindow = 0, failTotal = 0;
+  uint32_t sameCount = 0;    // consecutive identical readings (a frozen magnetometer)
   float rateHz = 0;
 } magS;
+
+constexpr uint32_t MAG_FROZEN_COUNT = 20;  // ~0.2 s of identical readings = not updating
 
 struct BaroState {
   bool available = false;
@@ -297,6 +300,7 @@ bool initMagModule() {
 
   fastMag.setRanges(8.0f, 2000.0f);
   fastMag.setWaitUs(MAG_READ_WAIT_US);
+  fastMag.setMagOnly(true);  // only a request at the mag registers refreshes the mag
   Wire.setClock(1000000);
   delay(20);
   float a[3], g[3], m[3];
@@ -319,6 +323,8 @@ void serviceMag() {
   if (!fastMag.ready()) return;
   float a[3], g[3], m[3];
   if (fastMag.finish(a, g, m)) {
+    const bool same = (m[0] == magS.raw[0] && m[1] == magS.raw[1] && m[2] == magS.raw[2]);
+    magS.sameCount = same ? magS.sameCount + 1 : 0;
     memcpy(magS.raw, m, sizeof(magS.raw));
     magS.timeMs = millis();
     magS.samplesWindow++;
@@ -407,7 +413,8 @@ void processImuSample(float a[3], float g[3], uint32_t nowUs) {
 
   if (millis() - imuS.ahrsStartMs > AHRS_STARTUP_MS) ahrs.setBeta(AHRS_BETA);
 
-  const bool magFresh = magS.available && magS.timeMs != 0 && millis() - magS.timeMs < MAG_STALE_MS;
+  const bool magFresh = magS.available && magS.timeMs != 0 && millis() - magS.timeMs < MAG_STALE_MS &&
+                        magS.sameCount < MAG_FROZEN_COUNT;
   bool useMag = magFresh && USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
   if (useMag) {
     const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
@@ -847,8 +854,9 @@ void printStatus() {
                   imuS.rateHz, (unsigned long)lsm.missed(), (unsigned long)(lsm.spiHz() / 1000000),
                   lsm.polling() ? " (POLLING: INT1 not seen)" : "", (unsigned long)imuS.readUsMax, imuS.tempC);
     if (magS.available) {
-      Serial.printf("Mag SEN0694: %.0f Hz, errors %lu, %s in AHRS\n", magS.rateHz,
-                    (unsigned long)magS.failTotal, imuS.magUsed ? "used" : "NOT used");
+      Serial.printf("Mag SEN0694: %.0f Hz, errors %lu, %s in AHRS%s\n", magS.rateHz,
+                    (unsigned long)magS.failTotal, imuS.magUsed ? "used" : "NOT used",
+                    magS.sameCount >= MAG_FROZEN_COUNT ? "  ** FROZEN: identical readings **" : "");
     } else {
       Serial.println(F("Mag SEN0694: NOT DETECTED (AHRS runs 6-DOF, yaw will drift)"));
     }

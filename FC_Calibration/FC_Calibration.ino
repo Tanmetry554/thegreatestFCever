@@ -552,6 +552,7 @@ void calibrateMag() {
   flushInput();
 
   int n = 0;
+  uint32_t magTries = 0, magZero = 0, magDup = 0;
   float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
   float prev[3] = {0, 0, 0};
   const uint32_t start = millis();
@@ -574,9 +575,12 @@ void calibrateMag() {
     if (now - lastSample >= MAG_SAMPLE_MS) {
       lastSample = now;
       float m[3];
+      magTries++;
       if (readMagRaw(m)) {
         const float norm = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
         const bool duplicate = (m[0] == prev[0] && m[1] == prev[1] && m[2] == prev[2]);
+        if (norm <= 1.0f) magZero++;
+        if (duplicate) magDup++;
         if (norm > 1.0f && norm < MAG_MAX_VALID_UT && !duplicate) {
           for (int i = 0; i < 3; i++) {
             magSamples[n][i] = m[i];
@@ -604,6 +608,11 @@ void calibrateMag() {
   setRGB(false, false, false);
 
   if (n < 300) {
+    Serial.printf("Mag reads: %lu tried, %lu all-zero, %lu identical to the previous one.\n",
+                  (unsigned long)magTries, (unsigned long)magZero, (unsigned long)magDup);
+    if (magTries > 0 && magZero + magDup >= magTries / 2) {
+      Serial.println(F("The magnetometer isn't updating (zero or repeated readings). Paste this output back."));
+    }
     fail("Too few mag samples");
     return;
   }
@@ -1207,6 +1216,7 @@ bool initMagModule() {
       configureImu();
       fastMag.setRanges(8.0f, 2000.0f);
       fastMag.setWaitUs(MAG_READ_WAIT_US);
+      fastMag.setMagOnly(true);  // only a request at the mag registers refreshes the mag
       return true;
     }
     delay(200);
