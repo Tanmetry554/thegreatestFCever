@@ -23,7 +23,8 @@ thegreatestFCever/
 
 ### Order of use
 
-1. Flash **FC_Calibration**. Run `2` (accel 6-point) → `3` (level) → `1` (gyro) → `4` (mag) → `5` (battery) → `6` (live check).
+1. Flash **FC_Calibration**. Run `2` (accel 6-point) → `3` (level) → `1` (gyro) → `4` (mag) → `9` (mag alignment)
+   → `5` (battery) → `6` (live check). `10` is an optional gyro scale check (flat 360° turn, mag as reference).
 2. Flash **FC_SensorTest**. It loads the calibration at boot and shows `Cal G A L M B` on the OLED
    (`+` stored, `-` missing, `*` = gyro bias measured fresh at this boot).
 3. Motor tests now run only on command: `t` (full), `1`–`4` (single), `a` (sweep), then `y` to confirm.
@@ -108,11 +109,9 @@ Raising the I2C clock to 1 MHz doesn't change this; the delay dominates. What th
 - `FC_Sen0694Fast.h` reads accel, gyro **and** mag in one 24-byte transaction (registers 0x0010–0x001B are
   contiguous), so 9-DOF costs one wait instead of two: ~96 Hz with the mag on every sample.
 - The read is split into start/finish, so FC_SensorTest's loop keeps running DShot, baro and serial during the wait.
-- The wait is `IMU_READ_WAIT_US` in FC_SensorTest (default 10000, the library's value). **FC_Calibration menu 11**
-  first checks the single read matches the library's two reads, then sweeps shorter waits with the quad still and
-  recommends the shortest one that still gives valid, *fresh* samples. Whether the module allows less than 10 ms
-  is unknown until you run it: the product page's 6400 Hz is the BMI323 chip's internal rate, not the I2C rate.
-- FC_Calibration's own steps still use the library reads (~90 Hz is plenty for calibration).
+- The wait is `MAG_READ_WAIT_US` in FC_Common.h. A speed test on this module measured 7 ms as the shortest that
+  still gives fresh, valid data (~127 samples/s; 1 ms and below returned corrupted data). The product page's
+  6400 Hz is the BMI323 chip's internal rate, not the I2C rate.
 
 That's fine for bench testing and calibration. It is **not** enough for a quadcopter attitude loop (typically 500 Hz to 8 kHz, with
 low latency). Options for the flight code, best first:
@@ -158,3 +157,19 @@ Board prep: cut the `0x6B/0x6A` jumper (required: it ties SDO to 3.3V) and the `
 SPI clock (10/4/1 MHz), configuration write + read-back, and 1.66 kHz data-ready sampling on INT1 with
 rate / missed samples / interval jitter / gyro noise / accel / temperature printed every second.
 Config: gyro and accel 1.66 kHz, ±2000 dps, ±16 g, gyro LPF1 ~221 Hz, BDU on, I2C/I3C off, pulsed data-ready.
+
+## Current sensor setup (LSM6DSO + SEN0694 magnetometer)
+
+- **Accel/gyro: LSM6DSO** on SPI (`FC_LSM6DSO.h`), ~1.7 kHz on its data-ready interrupt. FC_SensorTest runs the
+  AHRS, the safety checks and the altitude estimator on every sample.
+- **Magnetometer: SEN0694** on I2C, read in the background (~127 Hz). Its own accel/gyro are no longer used.
+  Readings older than 100 ms are not fused.
+- **Mag alignment:** the mag is on a different board, so `MAG_AXIS_MAP`/`MAG_AXIS_SIGN` in FC_Common.h map its raw
+  axes onto the LSM6DSO's. The default `{0,1,2}` / `{1,-1,-1}` is a 180° turn about X, correct when both boards
+  are components-up with their X arrows pointing the same way. **FC_Calibration menu 9** measures it: rotate the quad
+  in all directions; the gyro tracks the rotation, and the mapping that keeps the Earth's field constant wins
+  (all 24 possibilities scored; it refuses if the motion didn't cover enough axes to decide).
+- **Calibration records:** a flag marks gyro/accel/level as measured on the LSM6DSO. Records from the old IMU keep
+  their mag and battery calibration; their gyro/accel/level are cleared and must be redone (2, 3, 1).
+- Bench note: the OLED refresh blocks the loop ~25 ms, so idle status shows some missed IMU samples. The AHRS uses
+  measured time between samples, and the OLED is off while motors run.

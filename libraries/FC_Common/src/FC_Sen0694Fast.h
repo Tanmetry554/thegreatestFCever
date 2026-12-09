@@ -11,8 +11,8 @@
 //  - reads accel, gyro and mag in ONE 24-byte transaction (registers
 //    0x0010..0x001B are contiguous), so 9-DOF costs one wait;
 //  - is split into start() / poll(), so the wait does not block the loop;
-//  - has a configurable wait, so shorter waits can be tested with
-//    FC_Calibration menu 11. 10 ms (library value) is the safe default.
+//  - has a configurable wait. 10 ms is the library value; 7 ms was measured
+//    as the shortest that still gives fresh, valid data (MAG_READ_WAIT_US).
 //
 // Use the DFRobot library for begin()/configuration, then this for data.
 // =====================================================================

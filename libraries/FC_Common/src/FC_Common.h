@@ -23,7 +23,8 @@ namespace fc {
 // HARDWARE MAP (Teensy 4.1)
 // =====================================================================
 // ESCs: Serial1 (pin 1), Serial2 (pin 8), Serial3 (pin 14), Serial4 (pin 17)
-// IMU : Wire  (SDA 18 / SCL 19), DFRobot SEN0694 @ 0x4A
+// IMU : LSM6DSO on SPI (CS 34, INT1 22, shared SCK 13 / MOSI 11 / MISO 12)
+// MAG : DFRobot SEN0694 on Wire (SDA 18 / SCL 19) @ 0x4A, magnetometer only
 // Baro: SPI   (CS 10, MOSI 11, MISO 12, SCK 13), DPS310
 // OLED: Wire2 (SDA 25 / SCL 24), SSD1306 @ 0x3C
 
@@ -37,11 +38,16 @@ constexpr uint8_t PIN_BARO_CS  = 10;
 constexpr uint8_t PIN_OLED_SDA = 25;
 constexpr uint8_t PIN_OLED_SCL = 24;
 
+constexpr uint8_t PIN_IMU_CS   = 34;   // LSM6DSO chip select
+constexpr uint8_t PIN_IMU_INT1 = 22;   // LSM6DSO data-ready (no pull-up: must be low at power-up)
+
+// DFRobot SEN0694: now used for its magnetometer only.
 constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
-// SEN0694 operating mode: false = normal, true = high performance ("highest sampling
-// rate and accuracy" per the DFRobot library). FC_Calibration menu 11 measures both.
-// If you change it, redo gyro bias (menu 1) since the sensor's noise and offset can change.
+// SEN0694 operating mode: false = normal, true = high performance.
 constexpr bool    IMU_HIGH_PERFORMANCE = false;
+// Wait between the SEN0694 register request and the read. Measured on this
+// module with a speed test: 7 ms gives ~127 fresh samples/s; 1 ms and below corrupt data.
+constexpr uint32_t MAG_READ_WAIT_US = 7000;
 constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
 
 // =====================================================================
@@ -62,30 +68,25 @@ constexpr float BATT_PRESENT_V     = 5.0f;   // below this, assume no LiPo (USB 
 // Check these with the "Live sensor check" in FC_Calibration.
 // =====================================================================
 
-// Maps magnetometer axes onto accel/gyro axes. Output axis i = sign[i] * mag[map[i]].
-// Identity by default. The mag calibration is stored in RAW mag axes, so changing
-// this does NOT require redoing the mag calibration.
+// Accel and gyro come from the LSM6DSO. Its silkscreen shows X toward the top
+// connector, Y left and Z out of the components side, so mounted components-up
+// it is already Z-up (+1 g when level): no flip needed.
+
+// Maps the DFRobot magnetometer's RAW axes onto the LSM6DSO's axes:
+// output axis i = sign[i] * mag[map[i]].
+// The SEN0694's Z points INTO its board, so with both boards components-up and
+// their X arrows pointing the same way, the mapping is a 180 deg turn about X:
+// (x, y, z) -> (x, -y, -z). If you mount them differently, measure it with
+// FC_Calibration menu 9 and paste the two lines it prints here.
+// The mag calibration is stored in RAW mag axes, so changing this does NOT
+// require redoing the mag calibration.
 constexpr uint8_t MAG_AXIS_MAP[3]  = {0, 1, 2};
-constexpr int8_t  MAG_AXIS_SIGN[3] = {1, 1, 1};
+constexpr int8_t  MAG_AXIS_SIGN[3] = {1, -1, -1};
 
-// Maps gyro axes onto the accelerometer's RAW axes: output axis i = sign[i] * gyro[map[i]].
-// On the SEN0694 a flat 360 deg turn showed up on gyro X, not Z, so the gyro axes don't
-// match the accel axes. Measure with FC_Calibration menu 10 and paste its result here.
-// The stored gyro bias is in raw gyro axes, so changing this does NOT need a recalibration.
-constexpr uint8_t GYRO_AXIS_MAP[3]  = {0, 1, 2};
-constexpr int8_t  GYRO_AXIS_SIGN[3] = {1, 1, 1};
-
-// Rotation of the sensor board on the frame about Z, in 90-degree steps
-// (0, 90, 180, 270). If you change this you MUST redo the level calibration.
+// Rotation of the LSM6DSO board on the frame about Z, in 90-degree steps
+// (0, 90, 180, 270). Its X arrow should point at the nose. If you change this
+// you MUST redo the level calibration.
 constexpr int BOARD_YAW_DEG = 0;
-
-// The SEN0694 silkscreen shows X toward the pin header, Y to the right and
-// Z pointing INTO the board (away from the components), so lying flat
-// components-up it reads accel Z = -1 g. The rest of this code expects Z up
-// (+1 g when level). true = rotate 180 deg about X: (x, y, z) -> (x, -y, -z).
-// Set false only if you mount the module components-DOWN.
-// Changing this requires redoing the level calibration (nothing else).
-constexpr bool BOARD_FLIP_180_X = true;
 
 // =====================================================================
 // LED
@@ -137,6 +138,10 @@ enum CalFlag : uint32_t {
   CAL_LEVEL   = 1UL << 2,
   CAL_MAG     = 1UL << 3,
   CAL_BATTERY = 1UL << 4,
+  // Set when the gyro/accel/level sections were measured on the LSM6DSO. Older
+  // records (measured on the SEN0694's accel/gyro) lack it, and those three
+  // sections are then dropped; mag and battery calibration stay valid.
+  CAL_IMU_LSM6DSO = 1UL << 5,
 };
 
 struct CalibrationData {
@@ -229,6 +234,22 @@ inline CalLoadResult loadCalibration(CalibrationData& out) {
   return result;
 }
 
+// Clears gyro/accel/level if they were measured on the old IMU. Returns true if
+// anything was cleared (the caller should tell the user to redo those steps).
+inline bool dropOldImuCalibration(CalibrationData& c) {
+  if (c.flags & CAL_IMU_LSM6DSO) return false;
+  const uint32_t imuParts = CAL_GYRO | CAL_ACCEL | CAL_LEVEL;
+  if (!(c.flags & imuParts)) return false;
+  c.flags &= ~imuParts;
+  for (int i = 0; i < 3; i++) {
+    c.gyroBias[i] = 0.0f;
+    c.accelBias[i] = 0.0f;
+    c.accelScale[i] = 1.0f;
+    c.levelGravity[i] = (i == 2) ? 1.0f : 0.0f;
+  }
+  return true;
+}
+
 // Writes the record and reads it back. EEPROM.put() only rewrites bytes
 // that changed, so repeated saves don't wear the flash needlessly.
 inline bool saveCalibration(CalibrationData& c) {
@@ -297,25 +318,14 @@ inline Mat3 rotationGravityToZ(const float gIn[3]) {
   return R;
 }
 
-// Sensor axes -> frame axes: optional 180 deg flip about X, then yaw in 90 deg steps.
+// IMU axes -> frame axes: rotation about Z in 90 deg steps.
 inline void applyBoardAlignment(float v[3]) {
-  if (BOARD_FLIP_180_X) {
-    v[1] = -v[1];
-    v[2] = -v[2];
-  }
   const float x = v[0], y = v[1];
   switch (BOARD_YAW_DEG) {
     case 90:  v[0] =  y; v[1] = -x; break;
     case 180: v[0] = -x; v[1] = -y; break;
     case 270: v[0] = -y; v[1] =  x; break;
     default: break;
-  }
-}
-
-inline void remapGyroAxes(float v[3]) {
-  const float in[3] = {v[0], v[1], v[2]};
-  for (int i = 0; i < 3; i++) {
-    v[i] = GYRO_AXIS_SIGN[i] * in[GYRO_AXIS_MAP[i]];
   }
 }
 
@@ -328,9 +338,9 @@ inline void remapMagAxes(float v[3]) {
 
 // =====================================================================
 // SENSOR CORRECTION PIPELINE
-//   accel: raw -> (raw - bias) * scale -> board align -> level
-//   gyro : raw -> raw - bias -> axis map -> board align -> level
-//   mag  : raw -> (raw - off) * scale  -> axis map -> board align -> level
+//   accel: LSM6DSO raw -> (raw - bias) * scale -> board yaw -> level
+//   gyro : LSM6DSO raw -> raw - bias           -> board yaw -> level
+//   mag  : SEN0694 raw -> (raw - off) * scale  -> mag axis map (onto LSM6DSO axes) -> board yaw -> level
 // =====================================================================
 class SensorCorrection {
  public:
@@ -362,7 +372,6 @@ class SensorCorrection {
 
   void gyro(float v[3]) const {
     for (int i = 0; i < 3; i++) v[i] -= gyroBias_[i];
-    remapGyroAxes(v);
     applyBoardAlignment(v);
     mat3Apply(level_, v);
   }
@@ -394,6 +403,7 @@ class SensorCorrection {
 // =====================================================================
 inline void printCalibration(Print& out, const CalibrationData& c) {
   out.println(F("---- Stored calibration ----"));
+  out.printf("IMU sections measured on: %s\n", (c.flags & CAL_IMU_LSM6DSO) ? "LSM6DSO" : "(none / old IMU)");
   out.printf("Gyro    [%s] bias dps : %+.3f %+.3f %+.3f\n",
              (c.flags & CAL_GYRO) ? "OK" : "--", c.gyroBias[0], c.gyroBias[1], c.gyroBias[2]);
   out.printf("Accel   [%s] bias g   : %+.4f %+.4f %+.4f\n",

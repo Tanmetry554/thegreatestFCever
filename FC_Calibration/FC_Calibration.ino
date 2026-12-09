@@ -29,6 +29,8 @@
 #include <FC_Common.h>
 #include <FC_Madgwick.h>
 #include <FC_Sen0694Fast.h>
+#include <FC_LSM6DSO.h>
+#include <SPI.h>
 
 using namespace fc;
 
@@ -65,14 +67,16 @@ constexpr float BATTERY_SCALE_MAX = 1.15f;
 // =====================================================================
 DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IMU_I2C_ADDRESS);
 DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
-Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);  // menu 11 only
+Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
+Lsm6dso lsm;                                 // accel + gyro
 
 // Declared here (default argument lives only here) so it can be called before its definition.
 bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
 
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 
-bool imuOk  = false;
+bool lsmOk  = false;
+bool magOk  = false;
 bool oledOk = false;
 
 CalibrationData  cal;
@@ -83,16 +87,6 @@ static float magSamples[MAG_MAX_SAMPLES][3];  // 36 KB, fine on Teensy 4.1
 // =====================================================================
 // SMALL HELPERS
 // =====================================================================
-// Result of one wait setting in the menu 11 speed test. Defined up here because the
-// Arduino IDE inserts auto-generated function prototypes above the first function,
-// and a prototype returning this type needs the type to exist already.
-struct SpeedResult {
-  uint32_t waitUs;
-  float readsPerS, freshPerS, failPct;
-  uint32_t bad;
-  float accelMean, accelStd, gyroStd, magMean;
-};
-
 struct Welford3 {
   double mean[3];
   double m2[3];
@@ -141,24 +135,39 @@ void oledShow(const char* l1, const char* l2 = "", const char* l3 = "", const ch
   display.display();
 }
 
-bool readImuRaw(float a[3], float g[3], float m[3]) {
-  if (!imu.get9dofData(&rawAccel, &rawGyro, &rawMag)) return false;
-  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
-  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
-  m[0] = rawMag.x;   m[1] = rawMag.y;   m[2] = rawMag.z;
-  return true;
-}
-
-// Accel + gyro only. The DFRobot library has a delay(10) inside every I2C
-// register read, so this takes ~10 ms; get9dofData() does two reads (~20 ms).
+// Accel + gyro: the next LSM6DSO sample (raw axes, g and deg/s), ~1.7 kHz.
 bool readImu6(float a[3], float g[3]) {
-  if (!imu.get6dofData(&rawAccel, &rawGyro)) return false;
-  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
-  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
-  return true;
+  return lsmOk && lsm.readNext(a, g, nullptr);
 }
 
-// Samples raw accel + gyro as fast as the library allows (~90 Hz) for `ms`.
+// Magnetometer: one blocking SEN0694 read (~7 ms), raw module axes, uT.
+bool readMagRaw(float m[3]) {
+  if (!magOk) return false;
+  float a[3], g[3];
+  if (fastMag.pending()) {
+    while (!fastMag.ready()) {
+    }
+    fastMag.finish(a, g, m);
+  }
+  return fastMag.read(a, g, m);
+}
+
+// Magnetometer in the background, for loops that also read the fast IMU.
+// Returns true when a new raw reading was stored in m.
+bool pollMagRaw(float m[3]) {
+  if (!magOk) return false;
+  if (!fastMag.pending()) {
+    fastMag.start();
+    return false;
+  }
+  if (!fastMag.ready()) return false;
+  float a[3], g[3];
+  const bool ok = fastMag.finish(a, g, m);
+  fastMag.start();
+  return ok;
+}
+
+// Samples raw LSM6DSO accel + gyro (~1.7 kHz) for `ms`.
 bool sampleImu(uint32_t ms, Welford3& a, Welford3& g) {
   a.reset();
   g.reset();
@@ -224,6 +233,7 @@ void flushInput() {
 }
 
 bool saveAndReport(const char* what) {
+  cal.flags |= CAL_IMU_LSM6DSO;  // gyro/accel/level in this record belong to the LSM6DSO
   if (saveCalibration(cal)) {
     corr.begin(cal);
     Serial.printf(">> %s saved to EEPROM.\n", what);
@@ -245,8 +255,14 @@ void fail(const char* msg) {
 }
 
 bool requireImu() {
-  if (imuOk) return true;
-  Serial.println(F("IMU not detected. Check Wire pins 18/19 and the DIP switches."));
+  if (lsmOk) return true;
+  Serial.println(F("LSM6DSO not working. Check its SPI wiring (CS 34, INT1 22); FC_LSM6DSO_Test diagnoses it."));
+  return false;
+}
+
+bool requireMag() {
+  if (magOk) return true;
+  Serial.println(F("SEN0694 magnetometer not detected. Check Wire pins 18/19 and the DIP switches."));
   return false;
 }
 
@@ -437,7 +453,7 @@ void calibrateLevel() {
                 grav[0], grav[1], grav[2], n, tiltDeg);
   if (grav[2] <= 0.0f) {
     Serial.println(F("Gravity points along -Z after board alignment. If the quad really is level,"));
-    Serial.println(F("flip BOARD_FLIP_180_X in FC_Common.h (true for components-up, false for components-down)."));
+    Serial.println(F("the LSM6DSO is mounted components-DOWN; it must face components-up (Z out of the top)."));
     fail("Board reads upside down");
     return;
   }
@@ -523,7 +539,7 @@ bool fitEllipsoid(const float (*s)[3], int n, const float center0[3],
 }
 
 void calibrateMag() {
-  if (!requireImu()) return;
+  if (!requireMag()) return;
   Serial.println(F("\n[4] MAGNETOMETER"));
   Serial.println(F("Do this with the sensor mounted in its final place on the assembled quad,"));
   Serial.println(F("LiPo strapped in (its wiring and the PDB are part of what you're calibrating),"));
@@ -557,8 +573,8 @@ void calibrateMag() {
 
     if (now - lastSample >= MAG_SAMPLE_MS) {
       lastSample = now;
-      float a[3], g[3], m[3];
-      if (readImuRaw(a, g, m)) {
+      float m[3];
+      if (readMagRaw(m)) {
         const float norm = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
         const bool duplicate = (m[0] == prev[0] && m[1] == prev[1] && m[2] == prev[2]);
         if (norm > 1.0f && norm < MAG_MAX_VALID_UT && !duplicate) {
@@ -578,7 +594,7 @@ void calibrateMag() {
       Serial.printf("t=%2lus  samples=%4d  span X=%5.1f Y=%5.1f Z=%5.1f uT\n",
                     (unsigned long)((now - start) / 1000), n,
                     n ? mx[0] - mn[0] : 0.0f, n ? mx[1] - mn[1] : 0.0f, n ? mx[2] - mn[2] : 0.0f);
-      char l2[22], l3[22];
+      char l2[32], l3[32];
       snprintf(l2, sizeof(l2), "t=%lus n=%d", (unsigned long)((now - start) / 1000), n);
       snprintf(l3, sizeof(l3), "%.0f %.0f %.0f uT",
                n ? mx[0] - mn[0] : 0.0f, n ? mx[1] - mn[1] : 0.0f, n ? mx[2] - mn[2] : 0.0f);
@@ -729,7 +745,7 @@ void liveCheck() {
   Serial.println(F(" - Still: G within about +/-0.2 dps. Turning counter-clockwise seen from above: Gz positive."));
   Serial.println(F(" - |M| stays within a few % of the stored field strength in every orientation."));
   Serial.println(F(" - Yawing while level: Mx/My swing, Mz stays roughly constant. If Mz swings instead,"));
-  Serial.println(F("   the mag axes don't match the IMU axes: fix MAG_AXIS_MAP / MAG_AXIS_SIGN in FC_Common.h."));
+  Serial.println(F("   the mag axes don't match the IMU axes: run menu 9 (mag alignment)."));
   Serial.println(F(" - Roll/pitch match the physical tilt; yaw stays put when you only tilt."));
   delay(1500);
   flushInput();
@@ -739,24 +755,32 @@ void liveCheck() {
   f.setBeta(2.0f);
   const uint32_t start = millis();
   uint32_t lastUs = micros(), lastPrint = 0;
-  const bool useMag = corr.has(CAL_MAG);
+  const bool useMag = corr.has(CAL_MAG) && magOk;
+  bool magSeen = false;
   float a[3] = {0, 0, 1}, g[3] = {0, 0, 0}, m[3] = {0, 0, 0};
 
   while (!Serial.available()) {
-    const uint32_t nowUs = micros();
-    if (nowUs - lastUs >= 1000) {
-      const float dt = (nowUs - lastUs) * 1e-6f;
+    float nm[3];
+    if (pollMagRaw(nm)) {
+      memcpy(m, nm, sizeof(m));
+      corr.mag(m);
+      magSeen = true;
+    }
+    float na[3], ng[3];
+    if (lsm.readIfReady(na, ng, nullptr)) {
+      const uint32_t nowUs = micros();
+      float dt = (nowUs - lastUs) * 1e-6f;
       lastUs = nowUs;
-      if (readImuRaw(a, g, m)) {
-        corr.accel(a);
-        corr.gyro(g);
-        corr.mag(m);
-        if (millis() - start > 2000) f.setBeta(0.1f);
-        if (useMag) {
-          f.update(g[0], g[1], g[2], a[0], a[1], a[2], m[0], m[1], m[2], dt);
-        } else {
-          f.updateIMU(g[0], g[1], g[2], a[0], a[1], a[2], dt);
-        }
+      if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / 1700.0f;
+      memcpy(a, na, sizeof(a));
+      memcpy(g, ng, sizeof(g));
+      corr.accel(a);
+      corr.gyro(g);
+      if (millis() - start > 2000) f.setBeta(0.1f);
+      if (useMag && magSeen) {
+        f.update(g[0], g[1], g[2], a[0], a[1], a[2], m[0], m[1], m[2], dt);
+      } else {
+        f.updateIMU(g[0], g[1], g[2], a[0], a[1], a[2], dt);
       }
     }
 
@@ -777,11 +801,11 @@ void liveCheck() {
 }
 
 // =====================================================================
-// 9. GYRO SCALE CHECK (diagnostic, nothing is saved)
+// 10. GYRO SCALE CHECK (diagnostic, nothing is saved)
 // =====================================================================
 void gyroScaleCheck() {
   if (!requireImu()) return;
-  Serial.println(F("\n[9] GYRO SCALE CHECK"));
+  Serial.println(F("\n[10] GYRO SCALE CHECK"));
   Serial.println(F("Put the quad flat on the table, pushed against a straight edge (box, book, wall)."));
   Serial.println(F("Press Enter and DON'T MOVE IT until '>>> Now turn' appears (2 s). Then SLOWLY turn"));
   Serial.println(F("it exactly one full turn (360 deg) flat on the table, ONE direction only, over ~5 s."));
@@ -820,7 +844,7 @@ void gyroScaleCheck() {
   // Integrate all three axes (after board alignment) so a mismatch between
   // gyro and accel axes shows up as the turn landing on X or Y instead of Z.
   // The calibrated magnetometer gives an independent measurement of the real turn.
-  const bool useMag = corr.has(CAL_MAG);
+  const bool useMag = corr.has(CAL_MAG) && magOk;
   float magYaw = 0, lastMagAngle = 0;
   bool haveMagRef = false;
   float angle[3] = {0, 0, 0}, peak[3] = {0, 0, 0};
@@ -833,15 +857,22 @@ void gyroScaleCheck() {
       if (useMag) Serial.printf("   | mag yaw %+7.1f deg", magYaw);
       Serial.printf("   | max tilt %4.0f deg\n", maxTiltDeg);
     }
-    float av[3], gv[3], mv[3];
-    bool ok;
-    const bool magSample = useMag && (n % 5 == 0);
-    if (magSample) {
-      ok = readImuRaw(av, gv, mv);
-    } else {
-      ok = readImu6(av, gv);
+    float mv[3];
+    if (useMag && pollMagRaw(mv)) {
+      corr.mag(mv);
+      // The field seen in the body turns opposite to the body: body yaw = -(field angle change).
+      const float ang = atan2f(mv[1], mv[0]) * 57.29578f;
+      if (haveMagRef) {
+        float d = ang - lastMagAngle;
+        while (d > 180.0f) d -= 360.0f;
+        while (d < -180.0f) d += 360.0f;
+        magYaw -= d;
+      }
+      lastMagAngle = ang;
+      haveMagRef = true;
     }
-    if (!ok) continue;
+    float av[3], gv[3];
+    if (!lsm.readIfReady(av, gv, nullptr)) continue;
     {
       const float an = sqrtf(av[0] * av[0] + av[1] * av[1] + av[2] * av[2]);
       if (an > 0.5f) {
@@ -851,24 +882,10 @@ void gyroScaleCheck() {
         if (tilt > maxTiltDeg) maxTiltDeg = tilt;
       }
     }
-    if (magSample) {
-      corr.mag(mv);
-      // The field seen in the body turns opposite to the body: body yaw = -(field angle change).
-      const float a = atan2f(mv[1], mv[0]) * 57.29578f;
-      if (haveMagRef) {
-        float d = a - lastMagAngle;
-        while (d > 180.0f) d -= 360.0f;
-        while (d < -180.0f) d += 360.0f;
-        magYaw -= d;
-      }
-      lastMagAngle = a;
-      haveMagRef = true;
-    }
     const uint32_t nowUs = micros();
     const float dt = (nowUs - lastUs) * 1e-6f;
     lastUs = nowUs;
     for (int i = 0; i < 3; i++) gv[i] -= bias[i];
-    remapGyroAxes(gv);
     applyBoardAlignment(gv);
     for (int i = 0; i < 3; i++) {
       angle[i] += gv[i] * dt;
@@ -925,7 +942,8 @@ void gyroScaleCheck() {
     setRGB(true, false, false);
   } else if (best != 2) {
     Serial.printf(">> The yaw turn landed on gyro %c (%.2fx), not Z.\n", axisName[best], ratio);
-    Serial.println(F("   If menu 10 mapped that axis to roll/pitch, the gyro is inconsistent (not a simple axis swap)."));
+    Serial.println(F("   Accel and gyro come from the same chip, so this means the turn wasn't flat or"));
+    Serial.println(F("   BOARD_YAW_DEG in FC_Common.h doesn't match how the LSM6DSO is mounted."));
     oledShow("Yaw on wrong", "gyro axis", "see Serial");
     setRGB(true, false, false);
   } else if (signKnown && ratio < 0) {
@@ -946,344 +964,184 @@ void gyroScaleCheck() {
 }
 
 // =====================================================================
-// 10. GYRO AXIS MAPPING (prints constants for FC_Common.h, nothing saved)
+// 9. MAG ALIGNMENT (prints constants for FC_Common.h, nothing saved)
 // =====================================================================
-// Accel with the 6-point calibration applied, in RAW accel axes (no board alignment).
-void accelCalibratedRaw(const float in[3], float out[3]) {
-  const CalibrationData& c = corr.data();
-  for (int i = 0; i < 3; i++) {
-    out[i] = (c.flags & CAL_ACCEL) ? (in[i] - c.accelBias[i]) * c.accelScale[i] : in[i];
-  }
+// The magnetometer is on a different board from the LSM6DSO, so its axes must be
+// mapped onto the LSM6DSO's. While the quad is rotated, the gyro tracks how the
+// body turned; the Earth's field is fixed in the room, so with the right mapping
+// every mag reading, rotated back into the starting orientation, points the same
+// way. All 24 proper axis mappings are scored and the most consistent one wins.
+constexpr int ALIGN_MAX_SAMPLES = 1500;
+static float alignR[ALIGN_MAX_SAMPLES][9];  // body -> start rotation at each mag sample
+static float alignM[ALIGN_MAX_SAMPLES][3];  // calibrated mag in RAW module axes
+
+void quatToMatrix(const float q[4], float R[9]) {
+  const float w = q[0], x = q[1], y = q[2], z = q[3];
+  R[0] = 1 - 2 * (y * y + z * z); R[1] = 2 * (x * y - w * z);     R[2] = 2 * (x * z + w * y);
+  R[3] = 2 * (x * y + w * z);     R[4] = 1 - 2 * (x * x + z * z); R[5] = 2 * (y * z - w * x);
+  R[6] = 2 * (x * z - w * y);     R[7] = 2 * (y * z + w * x);     R[8] = 1 - 2 * (x * x + y * y);
 }
 
-int dominantAxis(const float v[3], float* fraction) {
-  int idx = 0;
-  for (int i = 1; i < 3; i++) {
-    if (fabsf(v[i]) > fabsf(v[idx])) idx = i;
-  }
-  const float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-  *fraction = (n > 0) ? fabsf(v[idx]) / n : 0;
-  return idx;
+// q <- q * exp(w*dt/2); w in rad/s, body axes.
+void quatIntegrate(float q[4], const float w[3], float dt) {
+  const float wn = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+  if (wn < 1e-9f) return;
+  const float half = 0.5f * wn * dt;
+  const float s = sinf(half) / wn, c = cosf(half);
+  const float d[4] = {c, w[0] * s, w[1] * s, w[2] * s};
+  const float r[4] = {q[0] * d[0] - q[1] * d[1] - q[2] * d[2] - q[3] * d[3],
+                      q[0] * d[1] + q[1] * d[0] + q[2] * d[3] - q[3] * d[2],
+                      q[0] * d[2] - q[1] * d[3] + q[2] * d[0] + q[3] * d[1],
+                      q[0] * d[3] + q[1] * d[2] - q[2] * d[1] + q[3] * d[0]};
+  const float n = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+  for (int i = 0; i < 4; i++) q[i] = r[i] / n;
 }
 
-// One ~90 deg tilt. trueRot = rotation the accelerometer saw (raw accel axes, deg),
-// gyroRot = what the gyro integrated (raw gyro axes, deg).
-bool measureTilt(const char* what, float trueRot[3], float gyroRot[3]) {
-  Serial.printf("\n%s\n", what);
-  Serial.println(F("Put the quad FLAT, hands off, press Enter (q = cancel)."));
-  oledShow("Axis map:", "flat, hands off", "Enter");
-  if (!waitForEnter()) return false;
-  delay(300);
+// Spread of the field direction (rotated into the start frame) for one mapping:
+// out[i] = sign[i] * m[map[i]]. 0 = perfectly constant.
+float alignmentError(int count, const int map[3], const int sign[3]) {
+  double sum[3] = {0, 0, 0}, sumSq = 0;
+  for (int k = 0; k < count; k++) {
+    float pm[3];
+    for (int i = 0; i < 3; i++) pm[i] = sign[i] * alignM[k][map[i]];
+    const float* R = alignR[k];
+    const float v[3] = {R[0] * pm[0] + R[1] * pm[1] + R[2] * pm[2],
+                        R[3] * pm[0] + R[4] * pm[1] + R[5] * pm[2],
+                        R[6] * pm[0] + R[7] * pm[1] + R[8] * pm[2]};
+    for (int i = 0; i < 3; i++) {
+      sum[i] += v[i];
+      sumSq += (double)v[i] * v[i];
+    }
+  }
+  const double meanSq = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) / ((double)count * count);
+  const double var = sumSq / count - meanSq;
+  return (float)sqrt(fmax(0.0, var) / fmax(1e-9, sumSq / count));
+}
 
+void magAlignment() {
+  if (!requireImu() || !requireMag()) return;
+  Serial.println(F("\n[9] MAG ALIGNMENT"));
+  if (!corr.has(CAL_MAG)) {
+    Serial.println(F("Do the magnetometer calibration (menu 4) first: without it the readings are"));
+    Serial.println(F("dominated by offsets and the alignment can't be measured."));
+    return;
+  }
+  Serial.println(F("Measures how the magnetometer's axes line up with the LSM6DSO's."));
+  Serial.println(F("Away from metal and laptops. Press Enter and keep the quad STILL until"));
+  Serial.println(F("'>>> Now rotate' appears (2 s). Then slowly rotate it through many orientations:"));
+  Serial.println(F("roll it, pitch it, yaw it, tip it over, for 15-30 s. Press Enter to finish."));
+  oledShow("Mag alignment", "Enter, still 2 s,", "then rotate", "in all directions");
+  if (!waitForEnter()) return;
+
+  delay(500);
   Welford3 a, g;
-  if (!sampleImu(1500, a, g)) {
+  if (!sampleImu(2000, a, g)) {
     fail("Too few IMU reads");
-    return false;
+    return;
   }
-  if (a.maxStd() > STILL_ACCEL_STD_G || g.maxStd() > STILL_GYRO_STD_DPS) {
-    fail("Moved while it should be still");
-    return false;
+  if (!isStill(a, g)) {
+    fail("Moved before '>>> Now rotate'. Retry.");
+    return;
   }
-  float tmp[3], g0[3], bias[3];
-  a.meanTo(tmp);
-  accelCalibratedRaw(tmp, g0);
+  float bias[3];
   g.meanTo(bias);
 
-  Serial.println(F(">>> Tilt it 90 deg now, HOLD IT STILL in the new position, press Enter. <<<"));
-  oledShow("TILT 90 deg", "hold still", "then Enter");
+  Serial.println(F(">>> Now rotate it in all directions, then press Enter. <<<"));
+  oledShow("ROTATE in all", "directions", "then Enter");
   setRGB(false, false, true);
   flushInput();
-  float w[3] = {0, 0, 0};
-  uint32_t lastUs = micros();
-  while (!Serial.available()) {
-    float av[3], gv[3];
-    if (!readImu6(av, gv)) continue;
-    const uint32_t nowUs = micros();
-    const float dt = (nowUs - lastUs) * 1e-6f;
-    lastUs = nowUs;
-    for (int i = 0; i < 3; i++) w[i] += (gv[i] - bias[i]) * dt;
+
+  float q[4] = {1, 0, 0, 0};
+  int count = 0;
+  float maxAngleDeg = 0;
+  uint32_t lastUs = micros(), lastPrint = millis();
+  const uint32_t start = millis();
+  while (!Serial.available() && count < ALIGN_MAX_SAMPLES && millis() - start < 40000) {
+    float av[3], gv[3], mv[3];
+    if (lsm.readIfReady(av, gv, nullptr)) {
+      const uint32_t nowUs = micros();
+      float dt = (nowUs - lastUs) * 1e-6f;
+      lastUs = nowUs;
+      if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / 1700.0f;
+      float w[3];
+      for (int i = 0; i < 3; i++) w[i] = (gv[i] - bias[i]) * 0.0174533f;
+      quatIntegrate(q, w, dt);
+    }
+    if (pollMagRaw(mv)) {
+      // offset/scale only, in RAW module axes (the mapping is what we're measuring)
+      for (int i = 0; i < 3; i++) mv[i] = (mv[i] - cal.magOffset[i]) * cal.magScale[i];
+      quatToMatrix(q, alignR[count]);
+      memcpy(alignM[count], mv, sizeof(mv));
+      count++;
+      const float ang = 2.0f * acosf(fminf(1.0f, fabsf(q[0]))) * 57.29578f;
+      if (ang > maxAngleDeg) maxAngleDeg = ang;
+    }
+    if (millis() - lastPrint >= 1000) {
+      lastPrint = millis();
+      Serial.printf("  t=%2lus  mag samples %d  largest rotation so far %3.0f deg\n",
+                    (unsigned long)((millis() - start) / 1000), count, maxAngleDeg);
+    }
   }
   flushInput();
   setRGB(false, false, false);
 
-  Welford3 a1, g1s;
-  if (!sampleImu(1000, a1, g1s)) {
-    fail("Too few IMU reads");
-    return false;
-  }
-  if (a1.maxStd() > STILL_ACCEL_STD_G) {
-    fail("Not held still after the tilt");
-    return false;
-  }
-  float g1[3];
-  a1.meanTo(tmp);
-  accelCalibratedRaw(tmp, g1);
-
-  // The "up" vector seen in the body turns by -theta about the body rotation axis u,
-  // so g0 x g1 = -sin(theta) u.
-  const float c[3] = {g0[1] * g1[2] - g0[2] * g1[1], g0[2] * g1[0] - g0[0] * g1[2], g0[0] * g1[1] - g0[1] * g1[0]};
-  const float sn = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-  const float cs = g0[0] * g1[0] + g0[1] * g1[1] + g0[2] * g1[2];
-  const float angleDeg = atan2f(sn, cs) * 57.29578f;
-  Serial.printf("Accel: tilted %.1f deg\n", angleDeg);
-  if (angleDeg < 60.0f || angleDeg > 120.0f) {
-    fail("Tilt was not about 90 deg");
-    return false;
-  }
-  for (int i = 0; i < 3; i++) {
-    trueRot[i] = -c[i] / sn * angleDeg;
-    gyroRot[i] = w[i];
-  }
-  Serial.printf("  rotation seen by accel (accel axes): X %+6.1f  Y %+6.1f  Z %+6.1f deg\n", trueRot[0], trueRot[1], trueRot[2]);
-  Serial.printf("  rotation seen by gyro  (gyro axes) : X %+6.1f  Y %+6.1f  Z %+6.1f deg\n", gyroRot[0], gyroRot[1], gyroRot[2]);
-  return true;
-}
-
-void gyroAxisMapping() {
-  if (!requireImu()) return;
-  Serial.println(F("\n[10] GYRO AXIS MAPPING"));
-  Serial.println(F("Two 90 deg tilts. The accelerometer measures how the quad really rotated and the"));
-  Serial.println(F("gyro measures what it thinks happened; comparing them gives the gyro axis mapping."));
-  Serial.println(F("Tip it over an edge so it rotates about one axis only. Any direction is fine."));
-  if (!(cal.flags & CAL_ACCEL)) {
-    Serial.println(F("(Accel not calibrated; using raw accel. Still fine for this.)"));
+  if (count < 300) {
+    fail("Too few samples: rotate for at least 15 s");
+    return;
   }
 
-  float r[2][3], w[2][3];
-  if (!measureTilt("STEP 1 of 2 (roll): tip it 90 deg onto its LEFT or RIGHT side.", r[0], w[0])) return;
-  if (!measureTilt("STEP 2 of 2 (pitch): tip it 90 deg NOSE UP or NOSE DOWN.", r[1], w[1])) return;
-
-  int map[3] = {-1, -1, -1};
-  int sign[3] = {0, 0, 0};
-  bool gyroUsed[3] = {false, false, false};
-  const char* axisName = "XYZ";
-  for (int k = 0; k < 2; k++) {
-    float fr, fw;
-    const int i = dominantAxis(r[k], &fr);
-    const int j = dominantAxis(w[k], &fw);
-    if (fr < 0.85f || fw < 0.85f) {
-      fail("Not a single-axis tilt. Tip straight over an edge.");
-      return;
-    }
-    if (map[i] != -1) {
-      fail("Both tilts were about the same axis. Do one roll and one pitch.");
-      return;
-    }
-    if (gyroUsed[j]) {
-      fail("Both tilts landed on the same gyro axis. Gyro data is inconsistent.");
-      return;
-    }
-    map[i] = j;
-    gyroUsed[j] = true;
-    sign[i] = (r[k][i] * w[k][j] > 0) ? 1 : -1;
-    Serial.printf("Accel axis %c <- %sgyro %c   (gyro/accel magnitude %.2f)\n",
-                  axisName[i], sign[i] > 0 ? "+" : "-", axisName[j], fabsf(w[k][j]) / fabsf(r[k][i]));
-  }
-
-  // Third axis: the one left over on each side. Its sign makes the mapping a proper
-  // rotation (determinant +1); a physical gyro can't be mirrored relative to the accel.
-  int i3 = 0, j3 = 0;
-  while (map[i3] != -1) i3++;
-  while (gyroUsed[j3]) j3++;
-  map[i3] = j3;
-  int inversions = 0;
-  for (int x = 0; x < 3; x++) {
-    for (int y = x + 1; y < 3; y++) {
-      if (map[x] > map[y]) inversions++;
+  // Score all 24 proper signed permutations (determinant +1).
+  const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+  const int parity[6] = {1, -1, -1, 1, 1, -1};
+  float bestErr = 1e9f, secondErr = 1e9f;
+  int bestMap[3] = {0, 1, 2}, bestSign[3] = {1, 1, 1};
+  for (int p = 0; p < 6; p++) {
+    for (int sbits = 0; sbits < 8; sbits++) {
+      const int sign[3] = {(sbits & 1) ? -1 : 1, (sbits & 2) ? -1 : 1, (sbits & 4) ? -1 : 1};
+      if (parity[p] * sign[0] * sign[1] * sign[2] != 1) continue;  // mirrored: not a rotation
+      const float e = alignmentError(count, perms[p], sign);
+      if (e < bestErr) {
+        secondErr = bestErr;
+        bestErr = e;
+        memcpy(bestMap, perms[p], sizeof(bestMap));
+        memcpy(bestSign, sign, sizeof(bestSign));
+      } else if (e < secondErr) {
+        secondErr = e;
+      }
     }
   }
-  const int parity = (inversions % 2 == 0) ? 1 : -1;
-  int others = 1;
-  for (int i = 0; i < 3; i++) {
-    if (i != i3) others *= sign[i];
-  }
-  sign[i3] = parity * others;
-  Serial.printf("Accel axis %c <- %sgyro %c   (derived: proper rotation)\n", axisName[i3], sign[i3] > 0 ? "+" : "-", axisName[j3]);
 
-  const bool identity = map[0] == 0 && map[1] == 1 && map[2] == 2 && sign[0] == 1 && sign[1] == 1 && sign[2] == 1;
+  Serial.printf("Samples: %d, largest rotation: %.0f deg\n", count, maxAngleDeg);
+  Serial.printf("Best mapping: field spread %.1f %%   next best: %.1f %%\n", 100 * bestErr, 100 * secondErr);
+  if (maxAngleDeg < 60.0f || secondErr < 2.0f * bestErr) {
+    Serial.println(F(">> Not conclusive: the best and next-best mappings are too close."));
+    Serial.println(F("   Rotate more, about several different axes (roll, pitch AND yaw), and retry."));
+    oledShow("Not conclusive", "rotate more", "in all directions");
+    setRGB(true, true, false);
+    return;
+  }
+  if (bestErr > 0.15f) {
+    Serial.println(F("Warning: even the best mapping leaves >15% spread. Metal nearby, poor mag"));
+    Serial.println(F("calibration, or very fast motion. Consider redoing menu 4, then this."));
+  }
+
   bool current = true;
   for (int i = 0; i < 3; i++) {
-    if (map[i] != GYRO_AXIS_MAP[i] || sign[i] != GYRO_AXIS_SIGN[i]) current = false;
+    if (bestMap[i] != MAG_AXIS_MAP[i] || bestSign[i] != MAG_AXIS_SIGN[i]) current = false;
   }
-  Serial.println();
   if (current) {
-    Serial.println(F(">> The mapping already in FC_Common.h matches. Nothing to change."));
-    oledShow("Gyro axes OK");
+    Serial.println(F(">> The mapping already in FC_Common.h is correct. Nothing to change."));
+    oledShow("Mag alignment OK");
     setRGB(false, true, false);
     return;
   }
-  Serial.println(identity ? F(">> Gyro axes match the accel axes (identity mapping).")
-                          : F(">> Gyro axes do NOT match the accel axes."));
-  Serial.println(F("Put these two lines in FC_Common.h (replacing the existing ones):"));
-  Serial.printf("constexpr uint8_t GYRO_AXIS_MAP[3]  = {%d, %d, %d};\n", map[0], map[1], map[2]);
-  Serial.printf("constexpr int8_t  GYRO_AXIS_SIGN[3] = {%d, %d, %d};\n", sign[0], sign[1], sign[2]);
-  Serial.println(F("Then re-flash and run menu 9: a flat turn should land on Z at ~1.00x."));
-  oledShow("Axis map done", "see Serial");
-  setRGB(false, true, false);
-}
-
-// =====================================================================
-// 11. IMU READ SPEED TEST (diagnostic, nothing is saved)
-// =====================================================================
-SpeedResult runSpeedStep(uint32_t waitUs, uint32_t ms) {
-  fastImu.setWaitUs(waitUs);
-  SpeedResult r = {waitUs, 0, 0, 0, 0, 0, 0, 0, 0};
-  Welford3 g;
-  g.reset();
-  double aSum = 0, aSq = 0, mSum = 0;
-  uint32_t attempts = 0, ok = 0, fresh = 0;
-  float prev[6] = {NAN, NAN, NAN, NAN, NAN, NAN};
-  const uint32_t start = millis();
-  while (millis() - start < ms) {
-    float a[3], gv[3], m[3];
-    attempts++;
-    if (!fastImu.read(a, gv, m)) continue;
-    ok++;
-    const float cur[6] = {a[0], a[1], a[2], gv[0], gv[1], gv[2]};
-    bool same = true;
-    for (int i = 0; i < 6; i++) {
-      if (cur[i] != prev[i]) same = false;
-      prev[i] = cur[i];
-    }
-    if (!same) fresh++;
-    const float an = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-    const float gmax = fmaxf(fabsf(gv[0]), fmaxf(fabsf(gv[1]), fabsf(gv[2])));
-    if (an < 0.8f || an > 1.2f || gmax > 30.0f || mn < 5.0f || mn > 300.0f) r.bad++;
-    aSum += an;
-    aSq += (double)an * an;
-    mSum += mn;
-    g.add(gv);
-  }
-  const float sec = ms / 1000.0f;
-  r.readsPerS = ok / sec;
-  r.freshPerS = fresh / sec;
-  r.failPct = attempts ? 100.0f * (attempts - ok) / attempts : 100.0f;
-  if (ok) {
-    r.accelMean = aSum / ok;
-    r.accelStd = sqrt(fmax(0.0, aSq / ok - (aSum / ok) * (aSum / ok)));
-    r.magMean = mSum / ok;
-    r.gyroStd = g.maxStd();
-  }
-  return r;
-}
-
-// Sweeps the module wait in the current sensor mode and picks the best one.
-void sweepWaits(bool hp, uint32_t& outWait, float& outFresh, float& outGyroStd) {
-  const uint32_t waits[] = {10000, 7000, 5000, 3000, 2000, 1000, 500, 200, 0};
-  const int nWaits = sizeof(waits) / sizeof(waits[0]);
-  SpeedResult res[nWaits];
-  Serial.println(F("\n wait_us  reads/s  fresh/s  fail%   bad   |a| mean   |a| std  gyro std   |m| mean"));
-  setRGB(false, false, true);
-  for (int k = 0; k < nWaits; k++) {
-    char l2[22];
-    snprintf(l2, sizeof(l2), "wait %lu us", (unsigned long)waits[k]);
-    oledShow(hp ? "IMU speed: HP" : "IMU speed: normal", l2, "hands off");
-    res[k] = runSpeedStep(waits[k], 2500);
-    const SpeedResult& r = res[k];
-    Serial.printf("%8lu %8.0f %8.0f %6.1f %5lu %10.4f %9.4f %9.3f %10.1f\n", (unsigned long)r.waitUs, r.readsPerS,
-                  r.freshPerS, r.failPct, (unsigned long)r.bad, r.accelMean, r.accelStd, r.gyroStd, r.magMean);
-  }
-  setRGB(false, false, false);
-
-  // 3) A wait is VALID if its data matches the 10 ms baseline: no failed reads, no
-  //    out-of-range values, same mean, no extra noise (half-updated data shows up as
-  //    extra gyro noise). Stop at the first invalid wait: shorter ones are worse.
-  //    Repeated (stale) samples are harmless and only lower fresh/s, so they don't stop the sweep.
-  const SpeedResult& base = res[0];
-  bool good[nWaits];
-  good[0] = true;
-  for (int k = 1; k < nWaits; k++) {
-    const SpeedResult& r = res[k];
-    good[k] = r.failPct == 0.0f && r.bad == 0 &&
-              fabsf(r.accelMean - base.accelMean) < 0.01f &&
-              r.accelStd < 2.0f * base.accelStd + 0.002f &&
-              r.gyroStd < 2.0f * base.gyroStd + 0.05f &&
-              fabsf(r.magMean - base.magMean) < 0.05f * base.magMean;
-    if (!good[k]) {
-      for (int j = k + 1; j < nWaits; j++) good[j] = false;
-      break;
-    }
-  }
-  // Among the good waits, take the longest one that still gives >= 95% of the best
-  // fresh rate: shorter waits that only re-read the same sample just load the bus.
-  float bestFresh = 0;
-  for (int k = 0; k < nWaits; k++) {
-    if (good[k] && res[k].freshPerS > bestFresh) bestFresh = res[k].freshPerS;
-  }
-  int pick = 0;
-  for (int k = 0; k < nWaits; k++) {
-    if (good[k] && res[k].freshPerS >= 0.95f * bestFresh) {
-      pick = k;
-      break;
-    }
-  }
-  outWait = res[pick].waitUs;
-  outFresh = res[pick].freshPerS;
-  outGyroStd = res[pick].gyroStd;
-}
-
-void imuSpeedTest() {
-  if (!requireImu()) return;
-  Serial.println(F("\n[11] IMU READ SPEED TEST"));
-  Serial.println(F("The module needs a wait between the register request and the read; the DFRobot"));
-  Serial.println(F("library uses 10 ms. This tries shorter waits with ONE 24-byte read for accel+gyro+mag"));
-  Serial.println(F("and checks the data stays valid and fresh. Put the quad on the table, hands off,"));
-  Serial.println(F("for ~50 s (both sensor modes). Press Enter (q = cancel)."));
-  oledShow("IMU speed test", "hands off ~50 s", "Enter");
-  if (!waitForEnter()) return;
-  delay(500);
-  fastImu.setRanges(8.0f, 2000.0f);
-
-  // 1) The single burst read must match the library's two separate reads.
-  float la[3], lg[3], lm[3], fa[3], fg[3], fm[3];
-  fastImu.setWaitUs(10000);
-  if (!readImuRaw(la, lg, lm) || !fastImu.read(fa, fg, fm)) {
-    fail("IMU read error");
-    return;
-  }
-  Serial.printf("Library read : A %+.3f %+.3f %+.3f  M %+.1f %+.1f %+.1f\n", la[0], la[1], la[2], lm[0], lm[1], lm[2]);
-  Serial.printf("Burst read   : A %+.3f %+.3f %+.3f  M %+.1f %+.1f %+.1f\n", fa[0], fa[1], fa[2], fm[0], fm[1], fm[2]);
-  bool match = true;
-  for (int i = 0; i < 3; i++) {
-    if (fabsf(la[i] - fa[i]) > 0.05f || fabsf(lm[i] - fm[i]) > 3.0f) match = false;
-  }
-  if (!match) {
-    fail("Burst read doesn't match library");
-    Serial.println(F("The module doesn't support reading accel+gyro+mag in one transaction. Keep the library reads."));
-    return;
-  }
-  Serial.println(F("Burst read matches the library."));
-
-  // 2) Sweep the wait in normal mode, then in high-performance mode.
-  uint32_t modeWait[2] = {10000, 10000};
-  float modeFresh[2] = {0, 0}, modeGyroStd[2] = {0, 0};
-  for (int mode = 0; mode < 2; mode++) {
-    const bool hp = (mode == 1);
-    Serial.printf("\n=== %s mode ===\n", hp ? "HIGH-PERFORMANCE" : "NORMAL");
-    configureImu(hp);
-    delay(300);
-    sweepWaits(hp, modeWait[mode], modeFresh[mode], modeGyroStd[mode]);
-  }
-  configureImu(IMU_HIGH_PERFORMANCE);  // back to the configured mode
-  fastImu.setWaitUs(10000);
-
-  const int best = (modeFresh[1] > 1.1f * modeFresh[0]) ? 1 : 0;
-  Serial.println();
-  Serial.printf("Normal mode          : wait %5lu us -> ~%.0f fresh samples/s, gyro noise %.3f dps\n",
-                (unsigned long)modeWait[0], modeFresh[0], modeGyroStd[0]);
-  Serial.printf("High-performance mode: wait %5lu us -> ~%.0f fresh samples/s, gyro noise %.3f dps\n",
-                (unsigned long)modeWait[1], modeFresh[1], modeGyroStd[1]);
-  Serial.println(F("'fresh/s' counts samples that differ from the previous one; repeats mean the module"));
-  Serial.println(F("returned the same data again, so reads/s above fresh/s adds nothing."));
-  Serial.println(F(">> Recommended settings:"));
-  Serial.printf("   FC_Common.h     : constexpr bool     IMU_HIGH_PERFORMANCE = %s;\n", best ? "true" : "false");
-  Serial.printf("   FC_SensorTest.ino: constexpr uint32_t IMU_READ_WAIT_US  = %lu;\n", (unsigned long)modeWait[best]);
-  if (best == 1) Serial.println(F("   After switching mode, redo menu 1 (gyro bias)."));
-  char l2[22];
-  snprintf(l2, sizeof(l2), "%s %lu us", best ? "HP" : "normal", (unsigned long)modeWait[best]);
-  oledShow("Speed test done", l2, "see Serial");
-  setRGB(false, true, false);
+  Serial.println(F(">> The mag mapping in FC_Common.h is WRONG for this mounting."));
+  Serial.println(F("Replace these two lines in FC_Common.h, re-flash, and run this again to confirm:"));
+  Serial.printf("constexpr uint8_t MAG_AXIS_MAP[3]  = {%d, %d, %d};\n", bestMap[0], bestMap[1], bestMap[2]);
+  Serial.printf("constexpr int8_t  MAG_AXIS_SIGN[3] = {%d, %d, %d};\n", bestSign[0], bestSign[1], bestSign[2]);
+  Serial.println(F("(The mag calibration itself does not need redoing.)"));
+  oledShow("Mag mapping", "needs change", "see Serial");
+  setRGB(true, true, false);
 }
 
 // =====================================================================
@@ -1300,10 +1158,9 @@ void printMenu() {
   Serial.println(F(" 6  Live sensor check"));
   Serial.println(F(" 7  Show stored calibration"));
   Serial.println(F(" 8  Erase calibration"));
-  Serial.println(F(" 9  Gyro scale check (diagnostic)"));
-  Serial.println(F("10  Gyro axis mapping (diagnostic)"));
-  Serial.println(F("11  IMU read speed test (diagnostic)"));
-  Serial.println(F(" Recommended order: 2, 3, 1, 4, 5, then 6 to verify."));
+  Serial.println(F(" 9  Mag alignment (measures MAG_AXIS_MAP)"));
+  Serial.println(F("10  Gyro scale check (diagnostic)"));
+  Serial.println(F(" Recommended order: 2, 3, 1, 4, 9, 5, then 6 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
 
@@ -1312,7 +1169,7 @@ void printMenu() {
            corr.has(CAL_GYRO) ? '+' : '-', corr.has(CAL_ACCEL) ? '+' : '-',
            corr.has(CAL_LEVEL) ? '+' : '-', corr.has(CAL_MAG) ? '+' : '-',
            corr.has(CAL_BATTERY) ? '+' : '-');
-  oledShow("Menu on Serial", l2, imuOk ? "IMU OK" : "IMU MISSING");
+  oledShow("Menu on Serial", l2, lsmOk ? "IMU OK" : "IMU MISSING", magOk ? "MAG OK" : "MAG MISSING");
 }
 
 // The module's own firmware applies config writes; the library sends them
@@ -1334,12 +1191,13 @@ bool configureImu(bool highPerf) {
     gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
     delay(50);
   }
-  Serial.printf("IMU config: %s mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
-                highPerf ? "high-performance" : "normal", modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  Serial.printf("SEN0694 config: %s mode %s\n", highPerf ? "high-performance" : "normal",
+                (modeOk && accelOk && gyroOk) ? "OK" : "FAILED");
   return modeOk && accelOk && gyroOk;
 }
 
-bool initImu() {
+// SEN0694 on Wire: magnetometer only.
+bool initMagModule() {
   Wire.begin();
   Wire.setClock(400000);
   delay(100);
@@ -1347,6 +1205,8 @@ bool initImu() {
     if (imu.begin()) {
       delay(50);
       configureImu();
+      fastMag.setRanges(8.0f, 2000.0f);
+      fastMag.setWaitUs(MAG_READ_WAIT_US);
       return true;
     }
     delay(200);
@@ -1369,17 +1229,35 @@ void setup() {
   Wire2.begin();
   oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS);
 
-  imuOk = initImu();
+  magOk = initMagModule();
+
+  // SPI bus: LSM6DSO + DPS310. The DPS310 isn't used here; keep it deselected.
+  pinMode(PIN_BARO_CS, OUTPUT);
+  digitalWrite(PIN_BARO_CS, HIGH);
+  SPI.begin();
+  const Lsm6dso::Status lsmStatus = lsm.begin(SPI, PIN_IMU_CS, PIN_IMU_INT1);
+  lsmOk = (lsmStatus == Lsm6dso::Status::OK);
 
   const CalLoadResult r = loadCalibration(cal);
+  const bool droppedOldImu = dropOldImuCalibration(cal);
   corr.begin(cal);
 
   Serial.println(F("\nTeensy 4.1 F330 calibration tool"));
-  Serial.printf("IMU : %s\n", imuOk ? "OK" : "NOT DETECTED");
+  if (lsmOk) {
+    Serial.printf("IMU : LSM6DSO OK (SPI %lu MHz, data-ready %s)\n", (unsigned long)(lsm.spiHz() / 1000000),
+                  lsm.polling() ? "NOT on INT1, polling" : "on INT1");
+  } else {
+    Serial.printf("IMU : LSM6DSO NOT working: %s\n", Lsm6dso::statusText(lsmStatus));
+  }
+  Serial.printf("MAG : SEN0694 %s\n", magOk ? "OK" : "NOT DETECTED");
   Serial.printf("OLED: %s\n", oledOk ? "OK" : "NOT DETECTED");
   Serial.printf("EEPROM calibration: %s\n", calLoadResultText(r));
   if (r != CalLoadResult::OK && r != CalLoadResult::EMPTY) {
     Serial.println(F("Stored data was rejected; starting from defaults."));
+  }
+  if (droppedOldImu) {
+    Serial.println(F("Gyro/accel/level were measured on the old IMU and have been cleared."));
+    Serial.println(F("Redo 2, 3, 1 for the LSM6DSO. The mag and battery calibration are kept."));
   }
   printMenu();
 }
@@ -1390,12 +1268,7 @@ void loop() {
   setRGB(false, false, false);
 
   if (strcmp(buf, "10") == 0) {
-    gyroAxisMapping();
-    printMenu();
-    return;
-  }
-  if (strcmp(buf, "11") == 0) {
-    imuSpeedTest();
+    gyroScaleCheck();
     printMenu();
     return;
   }
@@ -1406,7 +1279,7 @@ void loop() {
     case '4': calibrateMag(); break;
     case '5': calibrateBattery(); break;
     case '6': liveCheck(); break;
-    case '9': gyroScaleCheck(); break;
+    case '9': magAlignment(); break;
     case '7': printCalibration(Serial, cal); break;
     case '8': {
       Serial.println(F("Type ERASE to wipe all stored calibration:"));

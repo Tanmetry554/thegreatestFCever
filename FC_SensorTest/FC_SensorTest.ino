@@ -1,7 +1,9 @@
 // =====================================================================
 // FC_SensorTest.ino  —  Teensy 4.1 / F330 hardware bench test
 //
-// NOT a flight controller. Reads every sensor with calibration from
+// NOT a flight controller. Accel/gyro: LSM6DSO on SPI (~1.7 kHz, data-ready on
+// INT1). Magnetometer: DFRobot SEN0694 on I2C (its accel/gyro are not used).
+// Reads every sensor with calibration from
 // EEPROM applied (run FC_Calibration first), runs a Madgwick AHRS, and
 // runs motor tests ONLY when you ask over Serial and confirm.
 //
@@ -35,6 +37,7 @@
 #include <FC_Common.h>
 #include <FC_Madgwick.h>
 #include <FC_Sen0694Fast.h>
+#include <FC_LSM6DSO.h>
 #include <FC_AltEstimator.h>
 
 using namespace fc;
@@ -79,11 +82,8 @@ constexpr float    ALT_TIME_CONSTANT_S       = 2.0f;   // baro/accel crossover, 
 constexpr float    BARO_DISPLAY_ALPHA        = 0.15f;  // baro-only smoothing, printed for comparison
 
 // Scheduling
-// Wait between sending the register address and reading the data. The module's
-// firmware needs time to fetch it; 10000 us is the DFRobot library's value.
-// Run FC_Calibration menu 11 to find the smallest value that still gives valid,
-// fresh data on your module. The wait does not block the loop.
-constexpr uint32_t IMU_READ_WAIT_US  = 7000;  // measured with menu 11: ~127 fresh samples/s (10000 gave 92)
+constexpr uint32_t IMU_LOST_MS       = 50;    // no LSM6DSO sample for this long = IMU lost
+constexpr uint32_t MAG_STALE_MS      = 100;   // don't fuse a magnetometer reading older than this
 constexpr uint32_t DSHOT_PERIOD_US   = 1000;
 constexpr uint32_t BATTERY_PERIOD_MS = 100;
 constexpr uint32_t BARO_PERIOD_MS    = 20;
@@ -106,7 +106,8 @@ DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
 // clkDuring / clkAfter both 400 kHz on Wire2
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
 Adafruit_DPS310 dps;
-Sen0694Fast fastImu(Wire, IMU_I2C_ADDRESS);
+Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
+Lsm6dso lsm;
 AltEstimator altEst(ALT_TIME_CONSTANT_S);
 
 // Declared here (default argument lives only here) so it can be called before its definition.
@@ -133,14 +134,22 @@ struct ImuState {
   float roll = 0, pitch = 0, heading = 0;
 
   uint32_t lastTickUs = 0;
-  uint32_t readUs = 0, readUsMaxWindow = 0, readUsMax = 0;  // I2C transfer time (the wait is non-blocking)
+  uint32_t lastSampleMs = 0;
+  uint32_t readUsMaxWindow = 0, readUsMax = 0;  // SPI read time of one sample
   float accZ = 0;  // vertical acceleration, m/s^2, gravity removed
+  float tempC = 0;
   uint32_t samplesWindow = 0;
   float rateHz = 0;
-  uint32_t failTotal = 0;
-  uint32_t failConsecutive = 0;
   uint32_t ahrsStartMs = 0;
 } imuS;
+
+struct MagState {
+  bool available = false;
+  float raw[3] = {0, 0, 0};  // latest raw SEN0694 magnetometer reading, uT
+  uint32_t timeMs = 0;
+  uint32_t samplesWindow = 0, failTotal = 0;
+  float rateHz = 0;
+} magS;
 
 struct BaroState {
   bool available = false;
@@ -248,32 +257,12 @@ void stopAllMotors() {
 }
 
 // =====================================================================
-// IMU
+// IMU (LSM6DSO) AND MAGNETOMETER (SEN0694)
 // =====================================================================
-bool readImuRaw(float a[3], float g[3], float m[3]) {
-  if (!imu.get9dofData(&rawAccel, &rawGyro, &rawMag)) return false;
-  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
-  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
-  m[0] = rawMag.x;   m[1] = rawMag.y;   m[2] = rawMag.z;
-  return true;
-}
 
-// Accel + gyro only. The DFRobot library has a delay(10) inside EVERY I2C
-// register read, so this takes ~10 ms and get9dofData() (two reads) ~20 ms.
-// That caps this module at ~90 Hz accel/gyro, whatever the loop asks for.
-bool readImu6(float a[3], float g[3]) {
-  if (!imu.get6dofData(&rawAccel, &rawGyro)) return false;
-  a[0] = rawAccel.x; a[1] = rawAccel.y; a[2] = rawAccel.z;
-  g[0] = rawGyro.x;  g[1] = rawGyro.y;  g[2] = rawGyro.z;
-  return true;
-}
-
-// The module's own firmware applies config writes; the library sends them
-// back-to-back with no wait and my old code ignored the results. Give each
-// write time, retry failures, and report what happened.
+// The SEN0694's firmware applies config writes; give each time and retry.
 bool configureImu(bool highPerf) {
   bool modeOk = false, accelOk = false, gyroOk = false;
-  // Ranges are always re-applied after a mode change: a mode write appears to reset them.
   for (int i = 0; i < 3 && !modeOk; i++) {
     modeOk = imu.setSensorMode(highPerf ? DFRobot_Multi_DOF_IMU::eHighPerformanceMode
                                         : DFRobot_Multi_DOF_IMU::eNormalMode);
@@ -287,58 +276,56 @@ bool configureImu(bool highPerf) {
     gyroOk = imu.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS);
     delay(50);
   }
-  Serial.printf("IMU config: %s mode %s, accel +/-8 g %s, gyro +/-2000 dps %s\n",
-                highPerf ? "high-performance" : "normal", modeOk ? "OK" : "FAILED", accelOk ? "OK" : "FAILED", gyroOk ? "OK" : "FAILED");
+  Serial.printf("SEN0694 config: %s mode %s\n", highPerf ? "high-performance" : "normal",
+                (modeOk && accelOk && gyroOk) ? "OK" : "FAILED");
   return modeOk && accelOk && gyroOk;
 }
 
-bool initImu() {
+// SEN0694 on Wire: used for its magnetometer only.
+bool initMagModule() {
   Wire.begin();
   Wire.setClock(400000);
   delay(100);
-
   bool ok = false;
   for (int attempt = 0; attempt < 5 && !ok; attempt++) {
     ok = imu.begin();
-    if (!ok) {
-      Serial.println(F("IMU init attempt failed, retrying..."));
-      delay(200);
-    }
+    if (!ok) delay(200);
   }
   if (!ok) return false;
-
   delay(50);
   configureImu();
 
-  // Try 1 MHz; fall back to 400 kHz if 20 consecutive reads don't all succeed.
+  fastMag.setRanges(8.0f, 2000.0f);
+  fastMag.setWaitUs(MAG_READ_WAIT_US);
   Wire.setClock(1000000);
   delay(20);
   float a[3], g[3], m[3];
   bool fastOk = true;
-  for (int i = 0; i < 20 && fastOk; i++) {
-    fastOk = readImuRaw(a, g, m);
-    delay(2);
-  }
+  for (int i = 0; i < 10 && fastOk; i++) fastOk = fastMag.read(a, g, m);
   if (!fastOk) {
     Wire.setClock(400000);
-    Serial.println(F("IMU: 1 MHz unreliable, using 400 kHz."));
-  } else {
-    Serial.println(F("IMU: I2C at 1 MHz."));
+    Serial.println(F("SEN0694: 1 MHz unreliable, using 400 kHz."));
   }
   return true;
 }
 
-// Blocking 9-DOF read through the fast reader that keeps DShot frames going
-// during the module's wait. Finishes any read the main loop left pending.
-bool readImuKeepDshot(float a[3], float g[3], float m[3]) {
-  if (fastImu.pending()) {
-    while (!fastImu.ready()) serviceDshot();
-    float da[3], dg[3], dm[3];
-    fastImu.finish(da, dg, dm);
+// Non-blocking: starts a read, and collects it MAG_READ_WAIT_US later.
+void serviceMag() {
+  if (!magS.available) return;
+  if (!fastMag.pending()) {
+    if (!fastMag.start()) magS.failTotal++;
+    return;
   }
-  if (!fastImu.start()) return false;
-  while (!fastImu.ready()) serviceDshot();
-  return fastImu.finish(a, g, m);
+  if (!fastMag.ready()) return;
+  float a[3], g[3], m[3];
+  if (fastMag.finish(a, g, m)) {
+    memcpy(magS.raw, m, sizeof(magS.raw));
+    magS.timeMs = millis();
+    magS.samplesWindow++;
+  } else {
+    magS.failTotal++;
+  }
+  fastMag.start();
 }
 
 // Blocking. Keeps DShot alive (zero throttle) while it runs so the ESCs stay armed.
@@ -347,12 +334,11 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
   double aMean = 0, aM2 = 0;
   uint32_t n = 0;
   const uint32_t start = millis();
-  uint32_t lastUs = micros();
 
-  (void)lastUs;
   while (millis() - start < durationMs) {
-    float a[3], g[3], m[3];
-    if (!readImuKeepDshot(a, g, m)) continue;
+    serviceDshot();
+    float a[3], g[3];
+    if (!lsm.readIfReady(a, g, nullptr)) continue;
     n++;
     for (int i = 0; i < 3; i++) {
       const double d = g[i] - mean[i];
@@ -365,7 +351,7 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
     aM2 += d * (an - aMean);
   }
 
-  if (n < 30) return false;
+  if (n < 100) return false;
   for (int i = 0; i < 3; i++) {
     if (sqrt(m2[i] / (n - 1)) > GYRO_STILL_STD_DPS) return false;
   }
@@ -397,23 +383,18 @@ void resetAhrs() {
   imuS.ahrsStartMs = millis();
 }
 
-// One completed 9-DOF sample from the fast reader.
-void processImuSample(bool ok, float a[3], float g[3], float m[3], uint32_t transferUs, uint32_t nowUs) {
-  imuS.readUs = transferUs;
-  if (imuS.readUs > imuS.readUsMaxWindow) imuS.readUsMaxWindow = imuS.readUs;
-
-  if (!ok) {
-    imuS.failTotal++;
-    imuS.failConsecutive++;
-    return;
-  }
-  imuS.failConsecutive = 0;
+// One LSM6DSO sample (raw axes, g and deg/s) plus the latest magnetometer reading.
+void processImuSample(float a[3], float g[3], uint32_t nowUs) {
   imuS.samplesWindow++;
+  imuS.lastSampleMs = millis();
+  if (lsm.lastReadUs() > imuS.readUsMaxWindow) imuS.readUsMaxWindow = lsm.lastReadUs();
 
   float dt = (nowUs - imuS.lastTickUs) * 1e-6f;
   imuS.lastTickUs = nowUs;
-  if (dt <= 0.0f || dt > 0.1f) dt = IMU_READ_WAIT_US * 1e-6f;  // skip absurd steps after a long stall
+  if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / 1700.0f;  // skip absurd steps after a long stall
 
+  float m[3];
+  memcpy(m, magS.raw, sizeof(m));
   corr.accel(a);
   corr.gyro(g);
   corr.mag(m);
@@ -426,7 +407,8 @@ void processImuSample(bool ok, float a[3], float g[3], float m[3], uint32_t tran
 
   if (millis() - imuS.ahrsStartMs > AHRS_STARTUP_MS) ahrs.setBeta(AHRS_BETA);
 
-  bool useMag = USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
+  const bool magFresh = magS.available && magS.timeMs != 0 && millis() - magS.timeMs < MAG_STALE_MS;
+  bool useMag = magFresh && USE_MAG_IN_AHRS && corr.has(CAL_MAG) && (USE_MAG_WHILE_MOTORS || !anyMotorSpinning());
   if (useMag) {
     const float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     const float ref = corr.data().magFieldStrength;
@@ -524,7 +506,7 @@ bool escsArmed(uint32_t now) {
 // =====================================================================
 const char* startBlocker(uint32_t now) {
   if (!imuS.available) return "IMU not available";
-  if (imuS.failConsecutive > 5) return "IMU read errors";
+  if (millis() - imuS.lastSampleMs > IMU_LOST_MS) return "IMU not sampling";
   if (!batt.present) return "No LiPo (USB only)";
   if (batt.volts < MIN_START_BATTERY_V) return "Battery too low";
   if (!escsArmed(now)) return "ESCs still arming";
@@ -589,7 +571,7 @@ int16_t phaseThrottle(const MotorPhase& p, uint32_t t, bool& done) {
 }
 
 const char* safetyCheck(uint32_t now) {
-  if (!imuS.available || imuS.failConsecutive > 20) return "IMU lost";
+  if (!imuS.available || millis() - imuS.lastSampleMs > IMU_LOST_MS) return "IMU lost";
   if (imuS.gyroNormFilt > ABORT_GYRO_DPS) return "Rotation detected";
   if (fabsf(wrap180(imuS.roll - mt.rollRef)) > ABORT_TILT_DEG ||
       fabsf(imuS.pitch - mt.pitchRef) > ABORT_TILT_DEG) {
@@ -819,7 +801,7 @@ void updateOLED(uint32_t now) {
   display.print(line);
 
   display.setCursor(0, 36);
-  snprintf(line, sizeof(line), "IMU %4.0fHz Mag:%s", imuS.rateHz, imuS.magUsed ? "ON" : "OFF");
+  snprintf(line, sizeof(line), "IMU %4.0fHz Mag:%s", imuS.rateHz, imuS.magUsed ? "ON" : (magS.available ? "OFF" : "ERR"));
   display.print(line);
 
   display.setCursor(0, 45);
@@ -861,9 +843,15 @@ void printStatus() {
   }
 
   if (imuS.available) {
-    Serial.printf("IMU: %.0f Hz (wait %lu us), transfer %lu us (max %lu), errors %lu, mag %s\n",
-                  imuS.rateHz, (unsigned long)fastImu.waitUs(), (unsigned long)imuS.readUs, (unsigned long)imuS.readUsMax,
-                  (unsigned long)imuS.failTotal, imuS.magUsed ? "used" : "not used");
+    Serial.printf("IMU LSM6DSO: %.0f Hz, missed %lu, SPI %lu MHz%s, read max %lu us, temp %.1f C\n",
+                  imuS.rateHz, (unsigned long)lsm.missed(), (unsigned long)(lsm.spiHz() / 1000000),
+                  lsm.polling() ? " (POLLING: INT1 not seen)" : "", (unsigned long)imuS.readUsMax, imuS.tempC);
+    if (magS.available) {
+      Serial.printf("Mag SEN0694: %.0f Hz, errors %lu, %s in AHRS\n", magS.rateHz,
+                    (unsigned long)magS.failTotal, imuS.magUsed ? "used" : "NOT used");
+    } else {
+      Serial.println(F("Mag SEN0694: NOT DETECTED (AHRS runs 6-DOF, yaw will drift)"));
+    }
     Serial.printf("Attitude R/P/Y: %+.2f / %+.2f / %.2f deg\n", imuS.roll, imuS.pitch, imuS.heading);
     Serial.printf("Accel g : %+.4f %+.4f %+.4f\n", imuS.accel[0], imuS.accel[1], imuS.accel[2]);
     Serial.printf("Gyro dps: %+.3f %+.3f %+.3f\n", imuS.gyro[0], imuS.gyro[1], imuS.gyro[2]);
@@ -898,6 +886,7 @@ void setup() {
   batteryInit();
 
   calLoad = loadCalibration(calData);
+  const bool droppedOldImu = dropOldImuCalibration(calData);
   corr.begin(calData);
 
   // OLED on Wire2
@@ -914,14 +903,24 @@ void setup() {
     display.display();
   }
 
-  // IMU
-  imuS.available = initImu();
-  fastImu.setRanges(8.0f, 2000.0f);  // must match configureImu()
-  fastImu.setWaitUs(IMU_READ_WAIT_US);
-  Serial.println(imuS.available ? F("SEN0694 IMU detected.") : F("SEN0694 IMU NOT detected!"));
+  // Magnetometer (SEN0694 on Wire)
+  magS.available = initMagModule();
+  Serial.println(magS.available ? F("SEN0694 magnetometer detected.") : F("SEN0694 magnetometer NOT detected!"));
+
+  // SPI bus: LSM6DSO + DPS310. Keep the DPS310 deselected while the IMU starts.
+  pinMode(PIN_BARO_CS, OUTPUT);
+  digitalWrite(PIN_BARO_CS, HIGH);
+  SPI.begin();
+  const Lsm6dso::Status lsmStatus = lsm.begin(SPI, PIN_IMU_CS, PIN_IMU_INT1);
+  imuS.available = (lsmStatus == Lsm6dso::Status::OK);
+  if (imuS.available) {
+    Serial.printf("LSM6DSO detected: SPI %lu MHz, data-ready %s.\n", (unsigned long)(lsm.spiHz() / 1000000),
+                  lsm.polling() ? "NOT seen on INT1 (polling instead)" : "on INT1");
+  } else {
+    Serial.printf("LSM6DSO NOT working: %s\n", Lsm6dso::statusText(lsmStatus));
+  }
 
   // Barometer
-  SPI.begin();
   baro.available = dps.begin_SPI(PIN_BARO_CS, &SPI);
   if (baro.available) {
     dps.configurePressure(DPS310_32HZ, DPS310_8SAMPLES);
@@ -945,6 +944,10 @@ void setup() {
   Serial.println(F("TEENSY 4.1 F330 BENCH TEST"));
   Serial.println(F("================================"));
   Serial.printf("Calibration: %s\n", calLoadResultText(calLoad));
+  if (droppedOldImu) {
+    Serial.println(F("  ! accel/gyro/level were measured on the old IMU and are ignored."));
+    Serial.println(F("    Redo FC_Calibration steps 2, 3, 1 for the LSM6DSO (mag calibration is kept)."));
+  }
   if (calLoad == CalLoadResult::OK) {
     if (!corr.has(CAL_ACCEL)) Serial.println(F("  ! accel not calibrated"));
     if (!corr.has(CAL_LEVEL)) Serial.println(F("  ! level trim not set"));
@@ -960,6 +963,7 @@ void setup() {
 
   const uint32_t nowUs = micros();
   imuS.lastTickUs = nowUs;
+  imuS.lastSampleMs = millis();
   lastDshotUs = nowUs;
   lastLoopUs = nowUs;
   windowStartMs = millis();
@@ -977,22 +981,12 @@ void loop() {
   lastLoopUs = nowUs;
   if (loopUs > loopUsMaxWindow) loopUsMaxWindow = loopUs;
 
-  // IMU + AHRS (as fast as the library allows, ~80-90 Hz)
+  // IMU + AHRS on every LSM6DSO sample (~1.7 kHz); magnetometer read in the background
   if (imuS.available) {
-    if (!fastImu.pending()) {
-      if (!fastImu.start()) {
-        imuS.failTotal++;
-        imuS.failConsecutive++;
-      }
-    } else if (fastImu.ready()) {
-      float a[3], g[3], m[3];
-      const uint32_t t0 = micros();
-      const bool ok = fastImu.finish(a, g, m);
-      const uint32_t t1 = micros();
-      processImuSample(ok, a, g, m, t1 - t0, t1);
-      fastImu.start();  // next read's wait overlaps the rest of the loop
-    }
+    float a[3], g[3];
+    if (lsm.readIfReady(a, g, &imuS.tempC)) processImuSample(a, g, micros());
   }
+  serviceMag();
 
   handleSerial(now);
   updateMotorTest(now);
@@ -1030,6 +1024,8 @@ void loop() {
     const uint32_t elapsed = now - windowStartMs;
     imuS.rateHz = imuS.samplesWindow * 1000.0f / elapsed;
     imuS.samplesWindow = 0;
+    magS.rateHz = magS.samplesWindow * 1000.0f / elapsed;
+    magS.samplesWindow = 0;
     imuS.readUsMax = imuS.readUsMaxWindow;
     imuS.readUsMaxWindow = 0;
     loopUsMax = loopUsMaxWindow;
