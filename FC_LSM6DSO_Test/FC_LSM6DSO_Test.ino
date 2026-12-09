@@ -7,6 +7,8 @@
 //           CS  -> 34        INT1 -> 22
 // Board prep: cut the 0x6B/0x6A jumper (required for SPI) and the I2C
 // pull-up jumper (recommended).
+// SPI mode 0: confirmed working on hardware, and the DPS310 library uses mode 0
+// too, so the shared bus never changes clock polarity between devices.
 //
 // Serial Monitor 115200. Put the board flat, components up, and keep it still
 // for the noise numbers; tilt it to see the accel follow.
@@ -66,7 +68,7 @@ constexpr float NOMINAL_RATE_HZ  = 1666.0f;
 uint32_t spiHz = 1000000;
 
 void imuRead(uint8_t reg, uint8_t* buf, uint8_t len) {
-  SPI.beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_MODE3));
+  SPI.beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_MODE0));
   digitalWrite(PIN_IMU_CS, LOW);
   SPI.transfer(0x80 | reg);  // bit 7 = read
   for (uint8_t i = 0; i < len; i++) buf[i] = SPI.transfer(0x00);
@@ -81,7 +83,7 @@ uint8_t imuRead8(uint8_t reg) {
 }
 
 void imuWrite8(uint8_t reg, uint8_t val) {
-  SPI.beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_MODE3));
+  SPI.beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_MODE0));
   digitalWrite(PIN_IMU_CS, LOW);
   SPI.transfer(reg & 0x7F);  // bit 7 = 0: write
   SPI.transfer(val);
@@ -144,30 +146,31 @@ int misoLineTest() {
   return 0;
 }
 
-// Slow bit-banged SPI read (mode 3) on any pins, used to find swapped wires.
+// Slow bit-banged SPI read (mode 0, like the hardware reads) on any pins,
+// used to find swapped wires.
 uint8_t bitBangRead(uint8_t sck, uint8_t mosi, uint8_t reg) {
   pinMode(sck, OUTPUT);
   pinMode(mosi, OUTPUT);
   pinMode(DIAG_PIN_MISO, INPUT);
-  digitalWrite(sck, HIGH);  // mode 3: clock idles high
+  digitalWrite(sck, LOW);  // mode 0: clock idles low
   digitalWrite(PIN_IMU_CS, LOW);
   delayMicroseconds(5);
   const uint8_t cmd = 0x80 | reg;
-  for (int i = 7; i >= 0; i--) {  // address byte
-    digitalWrite(sck, LOW);
+  for (int i = 7; i >= 0; i--) {  // address byte: chip samples on the rising edge
     digitalWrite(mosi, (cmd >> i) & 1);
     delayMicroseconds(5);
     digitalWrite(sck, HIGH);
     delayMicroseconds(5);
+    digitalWrite(sck, LOW);  // after the 8th falling edge the chip drives the first data bit
   }
   uint8_t v = 0;
-  for (int i = 7; i >= 0; i--) {  // data byte: chip changes SDO on the falling edge
-    digitalWrite(sck, LOW);
+  for (int i = 7; i >= 0; i--) {  // data byte
     delayMicroseconds(5);
     digitalWrite(sck, HIGH);
     delayMicroseconds(2);
     v |= (digitalRead(DIAG_PIN_MISO) ? 1 : 0) << i;
     delayMicroseconds(3);
+    digitalWrite(sck, LOW);
   }
   digitalWrite(PIN_IMU_CS, HIGH);
   return v;
