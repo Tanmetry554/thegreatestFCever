@@ -6,17 +6,24 @@
 // Reads every sensor with calibration from
 // EEPROM applied (run FC_Calibration first), runs a Madgwick AHRS, and
 // runs motor tests ONLY when you ask over Serial and confirm.
+// Receiver: FlySky iBUS on Serial5 (pin 21), 10 channels, shown in the status.
+// Once FC_Calibration menu 11 has set an ARM switch, that switch is also a
+// kill switch: motor tests need it ON, and flipping it OFF (or losing the
+// signal) stops the motors.
 //
 // Serial Monitor: 115200 baud, line ending = "Newline".
 //   t      full test: motor 1..4 one at a time, then all-motor sweep
 //   1..4   test a single motor
 //   a      all-motor sweep only
-//   y      confirm (after t / 1-4 / a)
+//   p      RC throttle test: after y, flip the ARM switch ON with throttle down;
+//          the throttle stick then drives all 4 motors (capped at
+//          RC_TEST_MAX_COMMAND). ARM switch OFF ends it.
+//   y      confirm (after t / 1-4 / a / p)
 //   ANY key while motors run = immediate stop
 //   g      re-measure gyro bias (keep still)
 //   z      re-zero barometer altitude
 //   r      reset AHRS
-//   s      print stored calibration
+//   s      print stored calibration (sensors + receiver)
 //   h      help
 //
 // REMOVE ALL PROPELLERS before any motor test.
@@ -39,6 +46,7 @@
 #include <FC_Sen0694Fast.h>
 #include <FC_LSM6DSO.h>
 #include <FC_AltEstimator.h>
+#include <FC_RC.h>
 
 using namespace fc;
 
@@ -61,6 +69,12 @@ constexpr float    START_MAX_GYRO_DPS    = 10.0f;
 constexpr float    ABORT_GYRO_DPS        = 150.0f;  // quad rotating = props on / not held down
 constexpr float    ABORT_TILT_DEG        = 20.0f;   // attitude change since test start
 constexpr uint32_t CONFIRM_TIMEOUT_MS    = 10000;
+
+// RC throttle test ('p')
+constexpr int16_t  RC_TEST_MAX_COMMAND   = ALL_MOTORS_MAX_COMMAND;  // full stick = this (bench ceiling)
+constexpr float    RC_ARM_MAX_THROTTLE   = 0.05f;   // throttle must be below 5 % to arm
+constexpr uint32_t RC_ARM_WAIT_MS        = 30000;   // give up if not armed within this
+constexpr uint32_t RC_TEST_MAX_MS        = 120000;  // auto-stop after 2 minutes armed
 
 // AHRS
 constexpr bool     USE_MAG_IN_AHRS      = true;   // used only if the mag is calibrated
@@ -109,6 +123,7 @@ Adafruit_DPS310 dps;
 Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
 Lsm6dso lsm;
 AltEstimator altEst(ALT_TIME_CONSTANT_S);
+IbusReceiver rc;  // FlySky iBUS on Serial5 (pin 21)
 
 // Declared here (default argument lives only here) so it can be called before its definition.
 bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
@@ -117,6 +132,10 @@ CalibrationData  calData;
 CalLoadResult    calLoad = CalLoadResult::EMPTY;
 SensorCorrection corr;
 Madgwick         ahrs;
+RcCalibration    rcCal;
+CalLoadResult    rcLoad = CalLoadResult::EMPTY;
+bool             rcCalOk = false;
+RcCommands       rcCmd;
 
 bool oledAvailable = false;
 
@@ -166,6 +185,11 @@ struct BaroState {
   double calSum = 0;
 } baro;
 
+struct RcState {
+  uint32_t framesAtWindow = 0;
+  float rateHz = 0;
+} rcS;
+
 struct BatteryState {
   float volts = 0;
   bool present = false;
@@ -207,6 +231,8 @@ struct MotorTest {
   uint32_t lastAbortMs = 0;
   char message[22] = "";
   bool autoStarted = false;
+  bool rcThrottle = false;  // 'p' test: motors follow the throttle stick
+  bool rcArmed = false;     // 'p' test: ARM switch has been flipped ON with throttle down
 } mt;
 
 uint32_t lastDshotUs = 0;
@@ -343,6 +369,7 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
 
   while (millis() - start < durationMs) {
     serviceDshot();
+    rc.update();  // keep the receiver's serial buffer drained
     float a[3], g[3];
     if (!lsm.readIfReady(a, g, nullptr)) continue;
     n++;
@@ -509,6 +536,37 @@ bool escsArmed(uint32_t now) {
 }
 
 // =====================================================================
+// RECEIVER (FlySky iBUS)
+// =====================================================================
+void serviceRc() {
+  rc.update();
+  rcCmd = rcDecode(rc, rcCal, rcCalOk);
+}
+
+// The transmitter's ARM switch acts as a kill switch once menu 11 has set one.
+bool rcKillSwitch() { return rcCalOk && rcCal.armChannel < RC_CHANNELS; }
+
+// Extra start conditions from the receiver. nullptr = OK.
+const char* rcStartBlocker(bool rcThrottleTest) {
+  if (rcThrottleTest) {
+    if (!rcCalOk) return "RC not calibrated";
+    if (rcCal.armChannel >= RC_CHANNELS) return "RC: no arm switch";
+    if (!rcFailsafeDetectable(rcCal)) return "RC failsafe unsafe";
+  } else if (!rcKillSwitch()) {
+    return nullptr;  // no receiver set up: serial commands only, as before
+  }
+  if (!rcCmd.signal) return "RC: no signal";
+  if (rcCmd.failsafe) return "RC: failsafe";
+  if (rcThrottleTest) {
+    if (rcCmd.armSwitch) return "RC: arm switch is ON";
+    if (rcCmd.throttle > RC_ARM_MAX_THROTTLE) return "RC: throttle not low";
+  } else if (!rcCmd.armSwitch) {
+    return "RC: arm switch OFF";
+  }
+  return nullptr;
+}
+
+// =====================================================================
 // MOTOR TEST
 // =====================================================================
 const char* startBlocker(uint32_t now) {
@@ -538,6 +596,7 @@ void abortTest(const char* reason, uint32_t now) {
 
 void beginRunning(uint32_t now) {
   mt.mode = TestMode::RUNNING;
+  mt.rcArmed = false;
   mt.index = 0;
   mt.phaseStartMs = now;
   mt.runStartMs = now;
@@ -546,10 +605,15 @@ void beginRunning(uint32_t now) {
   mt.lowBattSinceMs = 0;
   setMessage(mt.label);
   Serial.printf("\n>>> RUNNING: %s. Send any key to stop. <<<\n", mt.label);
+  if (mt.rcThrottle) {
+    setMessage("Flip ARM ON, thr low");
+    Serial.println(F("Throttle fully down, then flip the ARM switch ON. ARM switch OFF ends the test."));
+  }
 }
 
 void requestTest(const MotorPhase* seq, uint8_t count, const char* label, uint32_t now) {
   const char* why = startBlocker(now);
+  if (!why) why = rcStartBlocker(false);
   if (why) {
     Serial.printf("Cannot start motor test: %s\n", why);
     setMessage(why);
@@ -558,10 +622,35 @@ void requestTest(const MotorPhase* seq, uint8_t count, const char* label, uint32
   mt.seq = seq;
   mt.count = count;
   mt.label = label;
+  mt.rcThrottle = false;
   mt.mode = TestMode::CONFIRM;
   mt.confirmStartMs = now;
   setMessage("Send y to confirm");
   Serial.printf("\n%s requested.\nPROPELLERS REMOVED? Send y within 10 s to start, anything else cancels.\n", label);
+  if (rcKillSwitch() && !rcFailsafeDetectable(rcCal)) {
+    Serial.println(F("NOTE: receiver failsafe is not detectable. Switching the transmitter OFF will NOT"));
+    Serial.println(F("      stop the motors. Use the ARM switch or any key."));
+  }
+}
+
+void requestRcTest(uint32_t now) {
+  const char* why = startBlocker(now);
+  if (!why) why = rcStartBlocker(true);
+  if (why) {
+    Serial.printf("Cannot start RC throttle test: %s\n", why);
+    if (strcmp(why, "RC failsafe unsafe") == 0) {
+      Serial.printf("  Receiver failsafe: %s. Fix it and rerun FC_Calibration menu 11.\n", rcFailsafeText(rcCal.failsafe));
+    }
+    setMessage(why);
+    return;
+  }
+  mt.label = "RC throttle test";
+  mt.rcThrottle = true;
+  mt.mode = TestMode::CONFIRM;
+  mt.confirmStartMs = now;
+  setMessage("Send y to confirm");
+  Serial.printf("\nRC throttle test requested: full stick = DShot %d of %d.\n", RC_TEST_MAX_COMMAND, DSHOT_MAX_COMMAND);
+  Serial.println(F("PROPELLERS REMOVED? Send y within 10 s to start, anything else cancels."));
 }
 
 int16_t phaseThrottle(const MotorPhase& p, uint32_t t, bool& done) {
@@ -584,6 +673,11 @@ const char* safetyCheck(uint32_t now) {
       fabsf(imuS.pitch - mt.pitchRef) > ABORT_TILT_DEG) {
     return "Tilt detected";
   }
+  if (mt.rcThrottle || rcKillSwitch()) {
+    if (rcCmd.failsafe) return rcCmd.signal ? "RC failsafe" : "RC signal lost";
+    const bool armRequired = !mt.rcThrottle || mt.rcArmed;
+    if (armRequired && !rcCmd.armSwitch) return "RC arm switch OFF";
+  }
   if (batt.volts < ABORT_BATTERY_V) {
     if (mt.lowBattSinceMs == 0) mt.lowBattSinceMs = now;
     if (now - mt.lowBattSinceMs > 500) return "Battery low/lost";
@@ -591,6 +685,39 @@ const char* safetyCheck(uint32_t now) {
     mt.lowBattSinceMs = 0;
   }
   return nullptr;
+}
+
+void endTest(const char* msg, const char* serialText) {
+  stopAllMotors();
+  mt.mode = TestMode::IDLE;
+  setMessage(msg);
+  Serial.println(serialText);
+}
+
+void updateRcThrottleTest(uint32_t now) {
+  if (!mt.rcArmed) {
+    for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
+    if (rcCmd.armSwitch) {
+      if (rcCmd.throttle > RC_ARM_MAX_THROTTLE) {
+        abortTest("Throttle not low", now);
+        return;
+      }
+      mt.rcArmed = true;
+      mt.phaseStartMs = now;
+      setMessage("RC ARMED");
+      Serial.printf("\n>>> RC ARMED: throttle stick drives all 4 motors (full stick = %d). ARM OFF = stop. <<<\n",
+                    RC_TEST_MAX_COMMAND);
+    } else if (now - mt.runStartMs > RC_ARM_WAIT_MS) {
+      endTest("Not armed: ended", "\nRC throttle test: not armed within 30 s, ended.");
+    }
+    return;
+  }
+  if (now - mt.phaseStartMs > RC_TEST_MAX_MS) {
+    endTest("RC test time limit", "\n>>> RC throttle test: 2 minute limit reached, motors stopped. <<<");
+    return;
+  }
+  const int16_t c = (int16_t)lroundf(rcCmd.throttle * RC_TEST_MAX_COMMAND);
+  for (int i = 0; i < 4; i++) mt.cmd[i] = constrain(c, (int16_t)0, RC_TEST_MAX_COMMAND);
 }
 
 void updateMotorTest(uint32_t now) {
@@ -614,9 +741,20 @@ void updateMotorTest(uint32_t now) {
     return;
   }
 
+  // RC test: ARM switch OFF after arming is the normal way to end it.
+  if (mt.rcThrottle && mt.rcArmed && !rcCmd.failsafe && !rcCmd.armSwitch) {
+    endTest("RC test ended", "\n>>> ARM switch OFF: RC throttle test ended. <<<");
+    return;
+  }
+
   const char* reason = safetyCheck(now);
   if (reason) {
     abortTest(reason, now);
+    return;
+  }
+
+  if (mt.rcThrottle) {
+    updateRcThrottleTest(now);
     return;
   }
 
@@ -628,12 +766,7 @@ void updateMotorTest(uint32_t now) {
     mt.index++;
     mt.phaseStartMs = now;
     for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
-    if (mt.index >= mt.count) {
-      stopAllMotors();
-      mt.mode = TestMode::IDLE;
-      setMessage("Test complete");
-      Serial.println(F("\n>>> Motor test complete. <<<"));
-    }
+    if (mt.index >= mt.count) endTest("Test complete", "\n>>> Motor test complete. <<<");
     return;
   }
 
@@ -647,9 +780,10 @@ void updateMotorTest(uint32_t now) {
 // SERIAL COMMANDS
 // =====================================================================
 void printHelp() {
-  Serial.println(F("\nCommands: t=full test  1-4=single motor  a=all-motor sweep  y=confirm"));
+  Serial.println(F("\nCommands: t=full test  1-4=single motor  a=all-motor sweep  p=RC throttle test  y=confirm"));
   Serial.println(F("          g=gyro bias  z=zero baro  r=reset AHRS  s=show calibration  h=help"));
   Serial.println(F("          While motors run: ANY key stops them."));
+  if (rcKillSwitch()) Serial.println(F("          RC ARM switch: must be ON for t/1-4/a; OFF or signal loss stops the motors."));
 }
 
 void handleSerial(uint32_t now) {
@@ -669,6 +803,7 @@ void handleSerial(uint32_t now) {
     if (mt.mode == TestMode::CONFIRM) {
       if (c == 'y' || c == 'Y') {
         const char* why = startBlocker(now);
+        if (!why) why = rcStartBlocker(mt.rcThrottle);
         if (why) {
           mt.mode = TestMode::IDLE;
           setMessage(why);
@@ -699,6 +834,9 @@ void handleSerial(uint32_t now) {
       case 'a': case 'A':
         requestTest(SEQ_SWEEP, 1, "All-motor sweep", now);
         break;
+      case 'p': case 'P':
+        requestRcTest(now);
+        break;
       case 'g': case 'G':
         if (imuS.available) {
           runGyroBiasCal();
@@ -715,6 +853,7 @@ void handleSerial(uint32_t now) {
         break;
       case 's': case 'S':
         printCalibration(Serial, calData);
+        printRcCalibration(Serial, rcCal, rcCalOk);
         break;
       case 'h': case 'H': case '?':
         printHelp();
@@ -808,7 +947,8 @@ void updateOLED(uint32_t now) {
   display.print(line);
 
   display.setCursor(0, 36);
-  snprintf(line, sizeof(line), "IMU %4.0fHz Mag:%s", imuS.rateHz, imuS.magUsed ? "ON" : (magS.available ? "OFF" : "ERR"));
+  snprintf(line, sizeof(line), "IMU%4.0f M:%s RC:%s", imuS.rateHz, imuS.magUsed ? "ON" : (magS.available ? "--" : "ER"),
+           !rcCmd.signal ? "--" : (rcCmd.failsafe ? "FS" : (rcCmd.armSwitch ? "ARM" : "OK")));
   display.print(line);
 
   display.setCursor(0, 45);
@@ -822,7 +962,7 @@ void updateOLED(uint32_t now) {
   if (mt.mode == TestMode::CONFIRM) display.print(F("CONFIRM: send y"));
   else if (mt.message[0]) display.print(mt.message);
   else if (batt.present && !escsArmed(now)) display.print(F("ESC arming..."));
-  else display.print(F("IDLE  t/1-4/a = test"));
+  else display.print(F("IDLE t/1-4/a/p = test"));
 
   display.display();
 }
@@ -830,8 +970,29 @@ void updateOLED(uint32_t now) {
 // =====================================================================
 // SERIAL STATUS
 // =====================================================================
+void printRcStatus() {
+  if (!rcCmd.signal) {
+    if (rc.bytes() == 0) Serial.println(F("RC iBUS: no signal (nothing on pin 21)"));
+    else if (rc.frames() == 0) Serial.printf("RC iBUS: %lu bytes but no valid frame (wrong port / not i-BUS?)\n", (unsigned long)rc.bytes());
+    else Serial.println(F("RC iBUS: SIGNAL LOST (transmitter off / out of range)"));
+    return;
+  }
+  Serial.printf("RC iBUS: %.0f Hz, bad frames %lu, %s | CH1-10:", rcS.rateHz, (unsigned long)rc.badFrames(),
+                rcCmd.failsafe ? "FAILSAFE" : "OK");
+  for (int i = 0; i < RC_CHANNELS; i++) Serial.printf(" %u", rc.channel(i));
+  Serial.println();
+  if (rcCalOk) {
+    Serial.printf("RC sticks: R %+.2f P %+.2f Y %+.2f T %3.0f%% | ARM %s | failsafe: %s\n", rcCmd.roll, rcCmd.pitch,
+                  rcCmd.yaw, rcCmd.throttle * 100.0f,
+                  rcCal.armChannel < RC_CHANNELS ? (rcCmd.armSwitch ? "ON" : "off") : "no switch",
+                  rcFailsafeText(rcCal.failsafe));
+  } else {
+    Serial.println(F("RC sticks: receiver not calibrated (FC_Calibration menu 11)"));
+  }
+}
+
 void printStatus() {
-  if (!serialCanWrite(600)) return;
+  if (!serialCanWrite(900)) return;
 
   Serial.println(F("--------------------------"));
   if (batt.present) Serial.printf("Battery: %.2f V (%.2f V/cell)\n", batt.volts, batt.volts / BATT_CELLS);
@@ -867,17 +1028,24 @@ void printStatus() {
   } else {
     Serial.println(F("IMU: NOT DETECTED"));
   }
+  printRcStatus();
   Serial.printf("Loop max: %lu us\n", (unsigned long)loopUsMax);
 
   const char* why = startBlocker(millis());
-  Serial.printf("Motors: %s\n", why ? why : "ready (t / 1-4 / a)");
+  if (!why) why = rcStartBlocker(false);
+  Serial.printf("Motors: %s\n", why ? why : "ready (t / 1-4 / a / p)");
 }
 
 void printTestTelemetry() {
   if (!serialCanWrite(120)) return;
-  Serial.printf("[%s] cmd %4d %4d %4d %4d | bat %5.2fV | |gyro| %5.1f dps | R%+5.1f P%+5.1f\n",
+  Serial.printf("[%s] cmd %4d %4d %4d %4d | bat %5.2fV | |gyro| %5.1f dps | R%+5.1f P%+5.1f",
                 mt.label, mt.cmd[0], mt.cmd[1], mt.cmd[2], mt.cmd[3], batt.volts,
                 imuS.gyroNormFilt, imuS.roll, imuS.pitch);
+  if (mt.rcThrottle || rcKillSwitch()) {
+    Serial.printf(" | RC thr %3.0f%% ARM %s%s", rcCmd.throttle * 100.0f, rcCmd.armSwitch ? "ON" : "off",
+                  rcCmd.failsafe ? " FAILSAFE" : "");
+  }
+  Serial.println();
 }
 
 // =====================================================================
@@ -896,6 +1064,11 @@ void setup() {
   calLoad = loadCalibration(calData);
   const bool droppedOldImu = dropOldImuCalibration(calData);
   corr.begin(calData);
+
+  // Receiver (iBUS on Serial5, pin 21)
+  rcLoad = loadRcCalibration(rcCal);
+  rcCalOk = (rcLoad == CalLoadResult::OK);
+  rc.begin(Serial5);
 
   // OLED on Wire2
   Wire2.setSDA(PIN_OLED_SDA);
@@ -964,6 +1137,12 @@ void setup() {
   } else {
     Serial.println(F("  ! Run FC_Calibration first. Raw sensor values in use."));
   }
+  Serial.printf("Receiver calibration: %s\n", calLoadResultText(rcLoad));
+  if (rcCalOk && !rcFailsafeDetectable(rcCal)) {
+    Serial.printf("  ! receiver failsafe: %s. RC throttle test disabled until fixed (FC_Calibration 11).\n",
+                  rcFailsafeText(rcCal.failsafe));
+  }
+  if (rcKillSwitch()) Serial.printf("  RC ARM switch (CH%d) is the motor kill switch.\n", rcCal.armChannel + 1);
   Serial.printf("OLED: %s\n", oledAvailable ? "READY" : "NOT DETECTED");
   Serial.printf("Motor auto-start: %s\n", AUTO_START_MOTOR_TEST ? "ON" : "OFF (command + confirm)");
   Serial.println(F("REMOVE ALL PROPELLERS BEFORE ANY MOTOR TEST."));
@@ -975,6 +1154,7 @@ void setup() {
   lastDshotUs = nowUs;
   lastLoopUs = nowUs;
   windowStartMs = millis();
+  rcS.framesAtWindow = rc.frames();  // don't count frames buffered during setup in the first rate
 }
 
 // =====================================================================
@@ -995,6 +1175,7 @@ void loop() {
     if (lsm.readIfReady(a, g, &imuS.tempC)) processImuSample(a, g, micros());
   }
   serviceMag();
+  serviceRc();
 
   handleSerial(now);
   updateMotorTest(now);
@@ -1034,6 +1215,8 @@ void loop() {
     imuS.samplesWindow = 0;
     magS.rateHz = magS.samplesWindow * 1000.0f / elapsed;
     magS.samplesWindow = 0;
+    rcS.rateHz = (rc.frames() - rcS.framesAtWindow) * 1000.0f / elapsed;
+    rcS.framesAtWindow = rc.frames();
     imuS.readUsMax = imuS.readUsMaxWindow;
     imuS.readUsMaxWindow = 0;
     loopUsMax = loopUsMaxWindow;

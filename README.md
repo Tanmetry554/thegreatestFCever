@@ -8,6 +8,7 @@ thegreatestFCever/
 ├── libraries/FC_Common/        shared library (copy into your Arduino libraries folder)
 │   └── src/FC_Common.h         pin map, EEPROM calibration record + CRC, correction pipeline
 │   └── src/FC_Madgwick.h       Madgwick AHRS that takes a measured dt
+│   └── src/FC_RC.h             FlySky iBUS decoder, receiver calibration record, stick decoding
 ├── FC_Calibration/             calibration tool, writes EEPROM
 └── FC_SensorTest/              your bench test, refined, reads EEPROM
 ```
@@ -24,11 +25,13 @@ thegreatestFCever/
 ### Order of use
 
 1. Flash **FC_Calibration**. Run `2` (accel 6-point) → `3` (level) → `1` (gyro) → `4` (mag) → `9` (mag alignment)
-   → `5` (battery) → `6` (live check). `10` is an optional gyro scale check (flat 360° turn, mag as reference).
+   → `5` (battery) → `11` (receiver) → `6` (live check) → `12` (receiver monitor).
+   `10` is an optional gyro scale check (flat 360° turn, mag as reference).
 2. Flash **FC_SensorTest**. It loads the calibration at boot and shows `Cal G A L M B` on the OLED
    (`+` stored, `-` missing, `*` = gyro bias measured fresh at this boot).
-3. Motor tests now run only on command: `t` (full), `1`–`4` (single), `a` (sweep), then `y` to confirm.
-   Any key while running stops all motors.
+3. Motor tests now run only on command: `t` (full), `1`–`4` (single), `a` (sweep), `p` (RC throttle),
+   then `y` to confirm. Any key while running stops all motors. Once menu 11 has set an ARM switch, that
+   switch must be ON for `t`/`1`–`4`/`a`, and flipping it OFF or losing the receiver stops the motors.
 
 The same EEPROM record is read by both sketches through `FC_Common.h`. If you ever change
 `CalibrationData`, bump `CAL_VERSION`; old data is then rejected rather than misread.
@@ -162,7 +165,7 @@ Config: gyro and accel 1.66 kHz, ±2000 dps, ±16 g, gyro LPF1 ~221 Hz, BDU on, 
 
 - **Accel/gyro: LSM6DSO** on SPI (`FC_LSM6DSO.h`), ~1.7 kHz on its data-ready interrupt. FC_SensorTest runs the
   AHRS, the safety checks and the altitude estimator on every sample.
-- **Magnetometer: SEN0694** on I2C, read in the background (~127 Hz). Its own accel/gyro are no longer used.
+- **Magnetometer: SEN0694** on I2C, read in the background (~95 Hz). Its own accel/gyro are no longer used.
   Readings older than 100 ms are not fused.
 - **Mag alignment:** the mag is on a different board, so `MAG_AXIS_MAP`/`MAG_AXIS_SIGN` in FC_Common.h map its raw
   axes onto the LSM6DSO's. The default `{0,1,2}` / `{1,-1,-1}` is a 180° turn about X, correct when both boards
@@ -173,3 +176,42 @@ Config: gyro and accel 1.66 kHz, ±2000 dps, ±16 g, gyro LPF1 ~221 Hz, BDU on, 
   their mag and battery calibration; their gyro/accel/level are cleared and must be redone (2, 3, 1).
 - Bench note: the OLED refresh blocks the loop ~25 ms, so idle status shows some missed IMU samples. The AHRS uses
   measured time between samples, and the OLED is off while motors run.
+
+## Receiver (FlySky FS-i6, iBUS, 10 channels)
+
+**Wiring** (receiver's iBUS **SERVO** port, not SENS):
+
+| Receiver | Teensy 4.1 |
+|---|---|
+| signal | **pin 21** (Serial5 RX) |
+| + (5 V) | 5 V from the same BEC that powers the Teensy (receiver needs 4.0-6.5 V) |
+| − | GND |
+
+Teensy pins are **not 5 V tolerant**. iBUS from FlySky receivers is normally 3.3 V, but measure it before
+connecting: receiver powered and bound, DC voltage from signal to GND must be ≤ 3.3 V. If it's higher,
+put a divider in the signal line (1 kΩ series, 2 kΩ to GND).
+
+**Transmitter:** SYSTEM > RX setup > Output mode > Serial = **i-BUS**. Assign switches to CH5-CH10
+(10-channel mod: FUNCTIONS SETUP > Aux. channels). Remove any mixes.
+
+**FC_Calibration menu 11** (stored in its own EEPROM record at address 256, so it never invalidates the
+sensor calibration):
+1. Rest position (sticks centred, throttle down, switches off).
+2. Full travel of every stick/switch/knob: per-channel min/max.
+3. Throttle up, roll right, pitch forward, yaw right: finds each stick's channel and direction (any
+   order, reversed channels handled). Refuses if another channel moves with it (a mix).
+4. ARM switch: flip the one you want; threshold is ¾ of the way to ARMED, so a 3-position switch's
+   middle counts as OFF.
+5. Failsafe test: switch the transmitter OFF. iBUS has no failsafe flag, so the tool records what the
+   receiver actually does:
+   - stops sending frames → detected after 100 ms (good)
+   - sends a throttle value below the normal range → detected by threshold (good)
+   - **keeps sending the last values → undetectable.** The tool prints how to set a throttle failsafe on
+     the FS-i6 below the normal low end; the RC throttle test stays disabled until it's fixed.
+
+**Menu 12** shows the live channels, frame rate, decoded sticks and the ARM switch.
+
+**FC_SensorTest:** the status shows frame rate, bad frames, CH1-10 and decoded sticks. The ARM switch is a
+motor kill switch (see above). `p` = RC throttle test: with the ARM switch OFF and throttle down send `p`,
+`y`, then flip ARM ON with throttle below 5 %; the stick drives all four motors up to `RC_TEST_MAX_COMMAND`
+(400 of 1999). ARM OFF ends it; signal loss, tilt, rotation, low battery, any key or a 2-minute limit stop it.

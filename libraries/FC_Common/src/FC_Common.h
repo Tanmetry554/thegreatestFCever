@@ -27,6 +27,7 @@ namespace fc {
 // MAG : DFRobot SEN0694 on Wire (SDA 18 / SCL 19) @ 0x4A, magnetometer only
 // Baro: SPI   (CS 10, MOSI 11, MISO 12, SCK 13), DPS310
 // OLED: Wire2 (SDA 25 / SCL 24), SSD1306 @ 0x3C
+// RC  : FlySky iBUS on Serial5 RX (pin 21), 115200 baud (see FC_RC.h)
 
 constexpr uint8_t PIN_LED_R = 4;
 constexpr uint8_t PIN_LED_G = 5;
@@ -50,6 +51,11 @@ constexpr bool    IMU_HIGH_PERFORMANCE = false;
 // not for the magnetometer, so it isn't used here.)
 constexpr uint32_t MAG_READ_WAIT_US = 10000;
 constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
+
+// FlySky receiver iBUS "SERVO" port -> Teensy pin 21 (Serial5 RX). The sketches
+// call rc.begin(Serial5); if you move it, use another free UART's RX pin
+// (Serial1-4 carry DShot, Serial6 is pins 24/25 = OLED, Serial8 RX is pin 34 = IMU CS).
+constexpr uint8_t PIN_RC_RX = 21;
 
 // =====================================================================
 // BATTERY DIVIDER (68k top, 10k bottom)

@@ -9,6 +9,9 @@
 //   3. Level trim (sensor board tilt relative to the frame)
 //   4. Magnetometer (hard iron + diagonal soft iron, ellipsoid fit)
 //   5. Battery voltage scale (needs a multimeter)
+//  11. Receiver (FlySky iBUS on Serial5 / pin 21): stick mapping, ranges,
+//      arm switch, and what the receiver does on signal loss (failsafe).
+//      Stored in its own EEPROM record (FC_RC.h).
 //
 // Each step saves immediately when it succeeds. A failed step leaves
 // the previously stored values untouched.
@@ -30,6 +33,7 @@
 #include <FC_Madgwick.h>
 #include <FC_Sen0694Fast.h>
 #include <FC_LSM6DSO.h>
+#include <FC_RC.h>
 #include <SPI.h>
 
 using namespace fc;
@@ -62,6 +66,11 @@ constexpr float    MAG_WARN_FIT_PCT    = 5.0f;
 constexpr float BATTERY_SCALE_MIN = 0.85f;
 constexpr float BATTERY_SCALE_MAX = 1.15f;
 
+constexpr uint16_t RC_MOVE_MIN_US     = 250;   // a stick/switch move must change its channel this much
+constexpr uint16_t RC_MIN_STICK_SPAN  = 600;   // stick channels must sweep at least this (max - min)
+constexpr uint16_t RC_CROSS_MAX_US    = 150;   // while holding one stick, others may drift this much
+constexpr uint16_t RC_FAILSAFE_MARGIN = 30;    // failsafe throttle must be this far below the normal minimum
+
 // =====================================================================
 // HARDWARE
 // =====================================================================
@@ -69,6 +78,7 @@ DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IM
 DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
 Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
 Lsm6dso lsm;                                 // accel + gyro
+IbusReceiver rc;                             // FlySky iBUS on Serial5 (pin 21)
 
 // Declared here (default argument lives only here) so it can be called before its definition.
 bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
@@ -81,6 +91,8 @@ bool oledOk = false;
 
 CalibrationData  cal;
 SensorCorrection corr;
+RcCalibration    rcCal;
+bool             rcCalOk = false;
 
 static float magSamples[MAG_MAX_SAMPLES][3];  // 36 KB, fine on Teensy 4.1
 
@@ -197,7 +209,10 @@ static bool lastCharWasCR = false;
 size_t readLine(char* buf, size_t len) {
   size_t i = 0;
   for (;;) {
-    while (!Serial.available()) yield();
+    while (!Serial.available()) {
+      rc.update();  // keep the receiver's serial buffer drained
+      yield();
+    }
     const char c = (char)Serial.read();
     if (c == '\n' && lastCharWasCR && i == 0) {  // LF of a CRLF pair
       lastCharWasCR = false;
@@ -1154,6 +1169,387 @@ void magAlignment() {
 }
 
 // =====================================================================
+// 11. RECEIVER (FlySky iBUS on Serial5, pin 21)
+// =====================================================================
+const char* const RC_FN_NAMES[RC_FUNCTIONS] = {"Roll", "Pitch", "Throttle", "Yaw"};
+
+// Waits for a line while servicing the receiver. If lo/hi are given, every
+// frame widens them (per-channel min/max). Returns the line length.
+size_t rcWaitLine(char* buf, size_t len, uint16_t* lo, uint16_t* hi) {
+  for (;;) {
+    if (rc.update() && lo && hi) {
+      for (int i = 0; i < RC_CHANNELS; i++) {
+        const uint16_t v = rc.channel(i);
+        if (v < lo[i]) lo[i] = v;
+        if (v > hi[i]) hi[i] = v;
+      }
+    }
+    if (Serial.available()) return readLine(buf, len);
+    yield();
+  }
+}
+
+// Enter = true, q = false (cancel).
+bool rcWaitEnter() {
+  char buf[16];
+  rcWaitLine(buf, sizeof(buf), nullptr, nullptr);
+  return !(buf[0] == 'q' || buf[0] == 'Q');
+}
+
+// Averages every channel over `ms`. False if the signal was lost.
+bool rcAverage(uint32_t ms, uint16_t out[RC_CHANNELS]) {
+  uint32_t sum[RC_CHANNELS] = {0};
+  uint32_t n = 0;
+  const uint32_t start = millis();
+  while (millis() - start < ms) {
+    if (rc.update()) {
+      n++;
+      for (int i = 0; i < RC_CHANNELS; i++) sum[i] += rc.channel(i);
+    }
+  }
+  if (n < 3 || !rc.signalOk()) return false;
+  for (int i = 0; i < RC_CHANNELS; i++) out[i] = (uint16_t)((sum[i] + n / 2) / n);
+  return true;
+}
+
+void printChannels(const char* label, const uint16_t v[RC_CHANNELS]) {
+  Serial.print(label);
+  for (int i = 0; i < RC_CHANNELS; i++) Serial.printf(" %4u", v[i]);
+  Serial.println();
+}
+
+// Waits up to 1 s for frames; explains what is wrong if none arrive.
+bool requireRc() {
+  rc.clear();
+  const uint32_t start = millis();
+  while (millis() - start < 1000 && !rc.signalOk()) rc.update();
+  if (rc.signalOk()) return true;
+  Serial.println(F("No iBUS signal from the receiver."));
+  if (rc.bytes() == 0) {
+    Serial.println(F("  Nothing at all arrives on Teensy pin 21 (Serial5 RX). Check:"));
+    Serial.println(F("  - signal wire from the receiver's iBUS SERVO port (not SENS) to pin 21"));
+    Serial.println(F("  - receiver GND to Teensy GND, receiver powered from 5 V"));
+    Serial.println(F("  - transmitter ON and bound: the receiver LED must be SOLID, not blinking"));
+    Serial.println(F("  - transmitter: SYSTEM > RX setup > Output mode > Serial = i-BUS"));
+  } else if (rc.frames() == 0) {
+    Serial.printf("  %lu bytes arrived but no valid iBUS frame (%lu with bad checksum).\n",
+                  (unsigned long)rc.bytes(), (unsigned long)rc.badFrames());
+    Serial.println(F("  Wrong receiver port (SENS or PPM), S.BUS selected instead of i-BUS, or a loose wire."));
+  } else {
+    Serial.println(F("  Frames arrived, then stopped: transmitter off, out of range, or binding lost."));
+  }
+  return false;
+}
+
+void rcCalibration() {
+  Serial.println(F("\n[11] RECEIVER (FlySky iBUS, 10 channels)"));
+  Serial.println(F("Nothing spins in this tool. Transmitter ON, receiver bound (solid LED)."));
+  Serial.println(F("Remove any mixes on the transmitter first. q = cancel at any prompt."));
+  oledShow("RC setup", "checking signal");
+  if (!requireRc()) {
+    fail("No receiver signal");
+    return;
+  }
+
+  RcCalibration c;
+  setRcCalibrationDefaults(c);
+  uint16_t neutral[RC_CHANNELS];
+
+  // ---- 1. rest position -------------------------------------------------
+  Serial.println(F("\nStep 1/5: sticks CENTRED, THROTTLE fully DOWN, every switch in its OFF position"));
+  Serial.println(F("(usually up / away from you). Don't touch the knobs. Press Enter."));
+  oledShow("RC 1/5: rest", "sticks centred", "throttle DOWN", "switches OFF");
+  if (!rcWaitEnter()) return;
+  if (!rcAverage(500, neutral)) {
+    fail("Receiver signal lost");
+    return;
+  }
+  printChannels("  rest     CH1-10:", neutral);
+
+  // ---- 2. full travel ---------------------------------------------------
+  Serial.println(F("\nStep 2/5: move BOTH sticks around the edges of their travel (full circles) 3-4 times,"));
+  Serial.println(F("flip every switch through all its positions, turn both knobs fully both ways. Press Enter."));
+  oledShow("RC 2/5: ranges", "circle both sticks", "flip all switches", "then Enter");
+  uint16_t lo[RC_CHANNELS], hi[RC_CHANNELS];
+  memcpy(lo, neutral, sizeof(lo));
+  memcpy(hi, neutral, sizeof(hi));
+  {
+    char buf[16];
+    rcWaitLine(buf, sizeof(buf), lo, hi);
+    if (buf[0] == 'q' || buf[0] == 'Q') return;
+  }
+  printChannels("  min      CH1-10:", lo);
+  printChannels("  max      CH1-10:", hi);
+
+  // ---- 3. which channel is which stick ---------------------------------
+  struct Prompt {
+    RcFunction fn;
+    const char* text;
+    const char* oled;
+  };
+  const Prompt prompts[4] = {
+      {RC_THROTTLE, "THROTTLE fully UP (mode 2: left stick up)", "throttle UP"},
+      {RC_ROLL, "ROLL fully RIGHT, throttle back down (mode 2: right stick right)", "roll RIGHT"},
+      {RC_PITCH, "PITCH fully FORWARD, away from you (mode 2: right stick up)", "pitch FORWARD"},
+      {RC_YAW, "YAW fully RIGHT, throttle down (mode 2: left stick right)", "yaw RIGHT"},
+  };
+  bool used[RC_CHANNELS] = {false};
+  for (int k = 0; k < 4; k++) {
+    const Prompt& p = prompts[k];
+    Serial.printf("\nStep 3/5 (%d of 4): hold %s and press Enter.\n", k + 1, p.text);
+    oledShow("RC 3/5: sticks", p.oled, "hold, then Enter");
+    if (!rcWaitEnter()) return;
+    uint16_t pos[RC_CHANNELS];
+    if (!rcAverage(300, pos)) {
+      fail("Receiver signal lost");
+      return;
+    }
+    int best = -1, bestD = 0, second = -1, secondD = 0;
+    for (int i = 0; i < RC_CHANNELS; i++) {
+      if (used[i]) continue;
+      const int d = abs((int)pos[i] - (int)neutral[i]);
+      if (d > bestD) {
+        second = best;
+        secondD = bestD;
+        best = i;
+        bestD = d;
+      } else if (d > secondD) {
+        second = i;
+        secondD = d;
+      }
+    }
+    if (best < 0 || bestD < RC_MOVE_MIN_US) {
+      Serial.printf("  No channel moved more than %u us. Hold the stick at the very end of its travel.\n",
+                    RC_MOVE_MIN_US);
+      fail("Stick not detected");
+      return;
+    }
+    // Holding one stick shouldn't move another channel much; a transmitter mix does.
+    if (second >= 0 && secondD > RC_CROSS_MAX_US && secondD > bestD / 4) {
+      Serial.printf("  CH%d and CH%d both moved (%d / %d us): a mix is active on the transmitter,\n",
+                    best + 1, second + 1, bestD, secondD);
+      Serial.println(F("  or you moved two sticks. Remove the mix and retry."));
+      fail("Two channels moved");
+      return;
+    }
+    used[best] = true;
+    c.map[p.fn] = (uint8_t)best;
+    c.reversed[p.fn] = pos[best] < neutral[best] ? 1 : 0;
+    Serial.printf("  -> %s = CH%d%s\n", RC_FN_NAMES[p.fn], best + 1, c.reversed[p.fn] ? " (reversed: handled)" : "");
+  }
+
+  // ---- ranges and centres ------------------------------------------------
+  for (int i = 0; i < RC_CHANNELS; i++) {
+    if (hi[i] - lo[i] < 100) {  // never moved (unassigned channel): keep nominal limits
+      c.minUs[i] = 1000;
+      c.maxUs[i] = 2000;
+    } else {
+      c.minUs[i] = lo[i];
+      c.maxUs[i] = hi[i];
+    }
+    c.centerUs[i] = constrain(neutral[i], c.minUs[i], c.maxUs[i]);
+  }
+  for (int f = 0; f < RC_FUNCTIONS; f++) {
+    const uint8_t ch = c.map[f];
+    if (c.maxUs[ch] - c.minUs[ch] < RC_MIN_STICK_SPAN) {
+      Serial.printf("  %s (CH%d) only moved %u us in step 2. Move it to both ends.\n", RC_FN_NAMES[f], ch + 1,
+                    c.maxUs[ch] - c.minUs[ch]);
+      fail("Stick range too small");
+      return;
+    }
+  }
+  const uint8_t thr = c.map[RC_THROTTLE];
+  c.centerUs[thr] = (uint16_t)((c.minUs[thr] + c.maxUs[thr]) / 2);
+  const RcFunction centred[3] = {RC_ROLL, RC_PITCH, RC_YAW};
+  for (int k = 0; k < 3; k++) {
+    const RcFunction f = centred[k];
+    const uint8_t ch = c.map[f];
+    if (neutral[ch] - c.minUs[ch] < 150 || c.maxUs[ch] - neutral[ch] < 150) {
+      Serial.printf("  %s (CH%d) wasn't centred in step 1 (rest %u, range %u-%u). Check its trim.\n",
+                    RC_FN_NAMES[f], ch + 1, neutral[ch], c.minUs[ch], c.maxUs[ch]);
+      fail("Stick not centred at rest");
+      return;
+    }
+  }
+  {
+    const uint16_t lowEnd = c.reversed[RC_THROTTLE] ? c.maxUs[thr] : c.minUs[thr];
+    if (abs((int)neutral[thr] - (int)lowEnd) > 50) {
+      Serial.printf("  Throttle (CH%d) wasn't fully down in step 1 (rest %u, low end %u).\n", thr + 1,
+                    neutral[thr], lowEnd);
+      fail("Throttle not down at rest");
+      return;
+    }
+  }
+
+  // ---- 4. arm switch -------------------------------------------------------
+  Serial.println(F("\nStep 4/5: flip the switch you want as the ARM switch to ARMED and press Enter."));
+  Serial.println(F("(s = no arm switch. Without one, FC_SensorTest's RC throttle test is disabled.)"));
+  oledShow("RC 4/5: arm switch", "flip it to ARMED", "Enter (s = none)");
+  {
+    char buf[16];
+    rcWaitLine(buf, sizeof(buf), nullptr, nullptr);
+    if (buf[0] == 'q' || buf[0] == 'Q') return;
+    if (buf[0] == 's' || buf[0] == 'S') {
+      c.armChannel = RC_NO_CHANNEL;
+      Serial.println(F("  -> no arm switch"));
+    } else {
+      uint16_t pos[RC_CHANNELS];
+      if (!rcAverage(300, pos)) {
+        fail("Receiver signal lost");
+        return;
+      }
+      int best = -1, bestD = 0;
+      for (int i = 0; i < RC_CHANNELS; i++) {
+        if (used[i]) continue;
+        const int d = abs((int)pos[i] - (int)neutral[i]);
+        if (d > bestD) {
+          best = i;
+          bestD = d;
+        }
+      }
+      if (best < 0 || bestD < RC_MOVE_MIN_US) {
+        Serial.println(F("  No switch channel changed. Is that switch assigned to a channel (CH5-CH10)"));
+        Serial.println(F("  on the transmitter? FS-i6: FUNCTIONS SETUP > Aux. channels."));
+        fail("Arm switch not detected");
+        return;
+      }
+      c.armChannel = (uint8_t)best;
+      c.armOnHigh = pos[best] > neutral[best] ? 1 : 0;
+      // 3/4 of the way to ARMED, so a 3-position switch's middle position counts as OFF.
+      c.armThresholdUs = (uint16_t)((neutral[best] + 3 * (int)pos[best]) / 4);
+      Serial.printf("  -> ARM = CH%d (off %u us, armed %u us)\n", best + 1, neutral[best], pos[best]);
+
+      Serial.println(F("Flip it back to OFF and press Enter."));
+      oledShow("RC 4/5: arm switch", "back to OFF", "then Enter");
+      if (!rcWaitEnter()) return;
+      uint16_t off[RC_CHANNELS];
+      if (!rcAverage(300, off)) {
+        fail("Receiver signal lost");
+        return;
+      }
+      const bool stillArmed = c.armOnHigh ? off[best] > c.armThresholdUs : off[best] < c.armThresholdUs;
+      if (stillArmed) {
+        fail("Arm switch still reads ARMED");
+        return;
+      }
+    }
+  }
+
+  // ---- 5. failsafe ---------------------------------------------------------
+  Serial.println(F("\nStep 5/5: FAILSAFE. Throttle fully DOWN, arm switch OFF."));
+  Serial.println(F("Switch the TRANSMITTER OFF, wait 3 seconds, then press Enter."));
+  oledShow("RC 5/5: failsafe", "TX OFF, wait 3 s", "then Enter");
+  if (!rcWaitEnter()) return;
+  {
+    const uint32_t t = millis();
+    while (millis() - t < 300) rc.update();
+  }
+  const uint16_t lowEnd = c.reversed[RC_THROTTLE] ? c.maxUs[thr] : c.minUs[thr];
+  if (!rc.signalOk()) {
+    c.failsafe = (uint8_t)RcFailsafe::SIGNAL_STOPS;
+    Serial.println(F("  -> The receiver STOPS sending frames when it loses the transmitter."));
+    Serial.printf("     The FC detects that after %lu ms. Good.\n", (unsigned long)RC_SIGNAL_TIMEOUT_MS);
+  } else {
+    const uint16_t us = rc.channel(thr);
+    const bool beyond = c.reversed[RC_THROTTLE] ? (us > c.maxUs[thr] + RC_FAILSAFE_MARGIN)
+                                                : (us + RC_FAILSAFE_MARGIN < c.minUs[thr]);
+    if (beyond) {
+      c.failsafe = (uint8_t)RcFailsafe::THROTTLE_LOW;
+      c.failsafeThrottleUs = (uint16_t)((us + lowEnd) / 2);
+      Serial.printf("  -> Frames continue with throttle at %u us, beyond its normal low end (%u us).\n", us, lowEnd);
+      Serial.printf("     The FC treats throttle %s %u us as failsafe. Good.\n",
+                    c.reversed[RC_THROTTLE] ? "above" : "below", c.failsafeThrottleUs);
+    } else {
+      c.failsafe = (uint8_t)RcFailsafe::HOLDS_LAST;
+      Serial.printf("  -> DANGER: frames continue and throttle reads %u us (normal range %u-%u).\n", us,
+                    c.minUs[thr], c.maxUs[thr]);
+      Serial.println(F("     The FC can't tell signal loss from normal flying. If you didn't actually"));
+      Serial.println(F("     switch the transmitter off, run 11 again. Otherwise set a throttle failsafe"));
+      Serial.println(F("     BELOW the normal low end on the FS-i6:"));
+      Serial.println(F("     1. FUNCTIONS SETUP > End points > CH3: set the LOW side to 120%."));
+      Serial.println(F("     2. FUNCTIONS SETUP > Failsafe > CH3: turn it On, hold throttle fully down,"));
+      Serial.println(F("        long-press CANCEL to save."));
+      Serial.println(F("     3. End points > CH3: set the low side back to 100%."));
+      Serial.println(F("     Then run 11 again. Until then the RC throttle test in FC_SensorTest is disabled."));
+    }
+  }
+
+  Serial.println(F("Switch the transmitter back ON and press Enter."));
+  oledShow("RC 5/5: failsafe", "TX back ON", "then Enter");
+  if (!rcWaitEnter()) return;
+  {
+    const uint32_t t = millis();
+    bool back = false;
+    while (millis() - t < 5000 && !back) {
+      rc.update();
+      back = rc.signalOk() && !rcThrottleFailsafe(c, rc.channel(thr));
+    }
+    if (!back) {
+      Serial.println(F("  ! Signal didn't come back within 5 s (saving anyway; check with menu 12)."));
+    }
+  }
+
+  rcCal = c;
+  if (saveRcCalibration(rcCal)) {
+    rcCalOk = true;
+    Serial.println(F(">> Receiver calibration saved to EEPROM."));
+    setRGB(false, true, false);
+    oledShow("Receiver", "SAVED");
+  } else {
+    rcCalOk = false;
+    Serial.println(F(">> EEPROM write/verify FAILED."));
+    setRGB(true, false, false);
+  }
+  printRcCalibration(Serial, rcCal, rcCalOk);
+}
+
+// =====================================================================
+// 12. RECEIVER MONITOR
+// =====================================================================
+void rcMonitor() {
+  Serial.println(F("\n[12] RECEIVER MONITOR. Send any key to stop."));
+  if (!rcCalOk) Serial.println(F("Receiver not calibrated (menu 11): sticks below assume CH1-4 = R, P, T, Y."));
+  Serial.println(F("Columns: frame rate, state, CH1-CH10 in us, then sticks: roll/pitch/yaw -1..+1, throttle %."));
+  delay(300);
+  flushInput();
+  rc.clear();
+
+  uint32_t lastPrint = 0, lastOled = 0, rateStart = millis(), rateFrames = 0;
+  float hz = 0;
+  while (!Serial.available()) {
+    rc.update();
+    const uint32_t now = millis();
+    if (now - rateStart >= 1000) {
+      hz = (rc.frames() - rateFrames) * 1000.0f / (now - rateStart);
+      rateFrames = rc.frames();
+      rateStart = now;
+    }
+    if (now - lastPrint < 200) {
+      yield();
+      continue;
+    }
+    lastPrint = now;
+    const RcCommands cmd = rcDecode(rc, rcCal, rcCalOk);
+    const char* state = !cmd.signal ? "NO SIGNAL" : (cmd.failsafe ? "FAILSAFE " : "OK       ");
+    Serial.printf("%3.0f Hz %s|", hz, state);
+    for (int i = 0; i < RC_CHANNELS; i++) Serial.printf(" %4u", rc.channel(i));
+    Serial.printf(" | R%+5.2f P%+5.2f Y%+5.2f T%3.0f%%", cmd.roll, cmd.pitch, cmd.yaw, cmd.throttle * 100.0f);
+    if (rcCal.armChannel < RC_CHANNELS) Serial.printf(" ARM %s", cmd.armSwitch ? "ON " : "off");
+    Serial.printf("  bad %lu\n", (unsigned long)rc.badFrames());
+
+    if (now - lastOled >= 500) {
+      lastOled = now;
+      char l1[22], l2[22], l3[22];
+      snprintf(l1, sizeof(l1), "%s %3.0fHz", cmd.signal ? (cmd.failsafe ? "FAILSAFE" : "RC OK") : "NO SIGNAL", hz);
+      snprintf(l2, sizeof(l2), "R%+5.2f P%+5.2f", cmd.roll, cmd.pitch);
+      snprintf(l3, sizeof(l3), "Y%+5.2f T%3.0f%%", cmd.yaw, cmd.throttle * 100.0f);
+      oledShow(l1, l2, l3, cmd.armSwitch ? "ARMED switch ON" : "arm switch off");
+    }
+  }
+  flushInput();
+}
+
+// =====================================================================
 // MENU
 // =====================================================================
 void printMenu() {
@@ -1169,7 +1565,10 @@ void printMenu() {
   Serial.println(F(" 8  Erase calibration"));
   Serial.println(F(" 9  Mag alignment (measures MAG_AXIS_MAP)"));
   Serial.println(F("10  Gyro scale check (diagnostic)"));
-  Serial.println(F(" Recommended order: 2, 3, 1, 4, 9, 5, then 6 to verify."));
+  Serial.printf("11  Receiver (iBUS)    [%s]%s\n", rcCalOk ? "done" : "    ",
+                (rcCalOk && !rcFailsafeDetectable(rcCal)) ? "  ! failsafe not detectable" : "");
+  Serial.println(F("12  Receiver monitor"));
+  Serial.println(F(" Recommended order: 2, 3, 1, 4, 9, 5, 11, then 6 and 12 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
 
@@ -1252,6 +1651,14 @@ void setup() {
   const bool droppedOldImu = dropOldImuCalibration(cal);
   corr.begin(cal);
 
+  const CalLoadResult rcLoad = loadRcCalibration(rcCal);
+  rcCalOk = (rcLoad == CalLoadResult::OK);
+  rc.begin(Serial5);
+  {
+    const uint32_t t = millis();
+    while (millis() - t < 300 && !rc.signalOk()) rc.update();
+  }
+
   Serial.println(F("\nTeensy 4.1 F330 calibration tool"));
   if (lsmOk) {
     Serial.printf("IMU : LSM6DSO OK (SPI %lu MHz, data-ready %s)\n", (unsigned long)(lsm.spiHz() / 1000000),
@@ -1260,8 +1667,10 @@ void setup() {
     Serial.printf("IMU : LSM6DSO NOT working: %s\n", Lsm6dso::statusText(lsmStatus));
   }
   Serial.printf("MAG : SEN0694 %s\n", magOk ? "OK" : "NOT DETECTED");
+  Serial.printf("RC  : iBUS on pin 21 %s\n", rc.signalOk() ? "OK" : (rc.bytes() ? "bytes but no valid frames" : "no signal"));
   Serial.printf("OLED: %s\n", oledOk ? "OK" : "NOT DETECTED");
   Serial.printf("EEPROM calibration: %s\n", calLoadResultText(r));
+  Serial.printf("EEPROM receiver calibration: %s\n", calLoadResultText(rcLoad));
   if (r != CalLoadResult::OK && r != CalLoadResult::EMPTY) {
     Serial.println(F("Stored data was rejected; starting from defaults."));
   }
@@ -1282,6 +1691,16 @@ void loop() {
     printMenu();
     return;
   }
+  if (strcmp(buf, "11") == 0) {
+    rcCalibration();
+    printMenu();
+    return;
+  }
+  if (strcmp(buf, "12") == 0) {
+    rcMonitor();
+    printMenu();
+    return;
+  }
   switch (buf[0]) {
     case '1': calibrateGyro(); break;
     case '2': calibrateAccel(); break;
@@ -1290,15 +1709,21 @@ void loop() {
     case '5': calibrateBattery(); break;
     case '6': liveCheck(); break;
     case '9': magAlignment(); break;
-    case '7': printCalibration(Serial, cal); break;
+    case '7':
+      printCalibration(Serial, cal);
+      printRcCalibration(Serial, rcCal, rcCalOk);
+      break;
     case '8': {
-      Serial.println(F("Type ERASE to wipe all stored calibration:"));
+      Serial.println(F("Type ERASE to wipe all stored calibration (sensors AND receiver):"));
       char conf[16];
       readLine(conf, sizeof(conf));
       if (strcmp(conf, "ERASE") == 0) {
         eraseCalibration();
         setCalibrationDefaults(cal);
         corr.begin(cal);
+        eraseRcCalibration();
+        setRcCalibrationDefaults(rcCal);
+        rcCalOk = false;
         Serial.println(F(">> Calibration erased."));
       } else {
         Serial.println(F("Not erased."));
