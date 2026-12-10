@@ -36,7 +36,10 @@ constexpr uint32_t IBUS_BAUD            = 115200;
 constexpr uint32_t RC_SIGNAL_TIMEOUT_MS = 100;   // ~13 missed frames
 constexpr uint16_t RC_VALID_MIN_US      = 800;   // a channel outside this = corrupt frame
 constexpr uint16_t RC_VALID_MAX_US      = 2200;
-constexpr float    RC_STICK_DEADBAND    = 0.02f; // fraction of half-travel around centre
+// Fraction of half-travel around centre that reads 0. The FS-i6 yaw stick was
+// measured springing back anywhere in 1484-1510 us (+/-16 us, ~3.4 % of half
+// travel); 4 % (~20 us) keeps a released stick at exactly 0.
+constexpr float    RC_STICK_DEADBAND    = 0.04f;
 
 // =====================================================================
 // iBUS DECODER

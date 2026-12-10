@@ -68,6 +68,7 @@ constexpr float BATTERY_SCALE_MAX = 1.15f;
 
 constexpr uint16_t RC_MOVE_MIN_US     = 250;   // a stick/switch move must change its channel this much
 constexpr uint16_t RC_MIN_STICK_SPAN  = 600;   // stick channels must sweep at least this (max - min)
+constexpr uint16_t RC_CENTRE_WARN_US  = 30;    // warn if a stick's rest is this far from mid-travel
 constexpr uint16_t RC_SHORT_SPAN_US   = 900;   // warn if a stick spans less than this
 constexpr uint16_t RC_CROSS_MAX_US    = 150;   // while holding one stick, others may drift this much
 constexpr uint16_t RC_FAILSAFE_MARGIN = 30;    // failsafe throttle must be this far below the normal minimum
@@ -1257,8 +1258,9 @@ void rcCalibration() {
   uint16_t neutral[RC_CHANNELS];
 
   // ---- 1. rest position -------------------------------------------------
-  Serial.println(F("\nStep 1/5: sticks CENTRED, THROTTLE fully DOWN, every switch in its OFF position"));
-  Serial.println(F("(usually up / away from you). Don't touch the knobs. Press Enter."));
+  Serial.println(F("\nStep 1/5: THROTTLE fully DOWN, every switch in its OFF position (usually up / away"));
+  Serial.println(F("from you), then take your fingers OFF both sticks so they spring to centre."));
+  Serial.println(F("Don't touch the knobs. Press Enter."));
   oledShow("RC 1/5: rest", "sticks centred", "throttle DOWN", "switches OFF");
   if (!rcWaitEnter()) return;
   if (!rcAverage(500, neutral)) {
@@ -1370,6 +1372,17 @@ void rcCalibration() {
                     RC_FN_NAMES[f], ch + 1, c.minUs[ch], c.maxUs[ch]);
       Serial.println(F("    Saved as measured, so full stick = 100 %. If you did reach the ends, check the"));
       Serial.println(F("    transmitter: End points for that channel, and SYSTEM > Sticks adjust."));
+    }
+  }
+  for (int f = 0; f < RC_FUNCTIONS; f++) {
+    if (f == RC_THROTTLE) continue;
+    const uint8_t ch = c.map[f];
+    const int mid = (c.minUs[ch] + c.maxUs[ch]) / 2;
+    const int off = (int)c.centerUs[ch] - mid;
+    if (abs(off) > RC_CENTRE_WARN_US) {
+      Serial.printf("  ! %s (CH%d) rest %u us is %+d us from the middle of its travel (%d us).\n",
+                    RC_FN_NAMES[f], ch + 1, c.centerUs[ch], off, mid);
+      Serial.println(F("    Was a finger on that stick in step 1? Centred, it would read off-zero. If so, run 11 again."));
     }
   }
   const uint8_t thr = c.map[RC_THROTTLE];
@@ -1528,7 +1541,7 @@ void rcMonitor() {
   flushInput();
   rc.clear();
 
-  uint32_t lastPrint = 0, lastOled = 0, rateStart = millis(), rateFrames = 0;
+  uint32_t lastPrint = millis(), lastOled = 0, rateStart = millis(), rateFrames = 0;  // first line after frames arrive
   float hz = 0;
   while (!Serial.available()) {
     rc.update();
