@@ -68,6 +68,7 @@ constexpr float BATTERY_SCALE_MAX = 1.15f;
 
 constexpr uint16_t RC_MOVE_MIN_US     = 250;   // a stick/switch move must change its channel this much
 constexpr uint16_t RC_MIN_STICK_SPAN  = 600;   // stick channels must sweep at least this (max - min)
+constexpr uint16_t RC_SHORT_SPAN_US   = 900;   // warn if a stick spans less than this
 constexpr uint16_t RC_CROSS_MAX_US    = 150;   // while holding one stick, others may drift this much
 constexpr uint16_t RC_FAILSAFE_MARGIN = 30;    // failsafe throttle must be this far below the normal minimum
 
@@ -1335,7 +1336,11 @@ void rcCalibration() {
     used[best] = true;
     c.map[p.fn] = (uint8_t)best;
     c.reversed[p.fn] = pos[best] < neutral[best] ? 1 : 0;
-    Serial.printf("  -> %s = CH%d%s\n", RC_FN_NAMES[p.fn], best + 1, c.reversed[p.fn] ? " (reversed: handled)" : "");
+    // A stick held at the end of its travel is a better end point than a sweep that may cut corners.
+    if (pos[best] < lo[best]) lo[best] = pos[best];
+    if (pos[best] > hi[best]) hi[best] = pos[best];
+    Serial.printf("  -> %s = CH%d%s (held at %u us)\n", RC_FN_NAMES[p.fn], best + 1,
+                  c.reversed[p.fn] ? ", reversed: handled" : "", pos[best]);
   }
 
   // ---- ranges and centres ------------------------------------------------
@@ -1356,6 +1361,15 @@ void rcCalibration() {
                     c.maxUs[ch] - c.minUs[ch]);
       fail("Stick range too small");
       return;
+    }
+  }
+  for (int f = 0; f < RC_FUNCTIONS; f++) {
+    const uint8_t ch = c.map[f];
+    if (c.maxUs[ch] - c.minUs[ch] < RC_SHORT_SPAN_US) {
+      Serial.printf("  ! %s (CH%d) only spans %u-%u us (a full stick is normally ~1000 us of travel).\n",
+                    RC_FN_NAMES[f], ch + 1, c.minUs[ch], c.maxUs[ch]);
+      Serial.println(F("    Saved as measured, so full stick = 100 %. If you did reach the ends, check the"));
+      Serial.println(F("    transmitter: End points for that channel, and SYSTEM > Sticks adjust."));
     }
   }
   const uint8_t thr = c.map[RC_THROTTLE];
