@@ -44,7 +44,11 @@ constexpr float    RC_STICK_DEADBAND    = 0.02f; // fraction of half-travel arou
 class IbusReceiver {
  public:
   // Teensy 4.1: Serial5 = RX pin 21 (TX pin 20 is driven but not needed).
-  void begin(HardwareSerial& port) {
+  // A template because Serial5's concrete class differs between Teensyduino
+  // versions (HardwareSerialIMXRT in current ones); addMemoryForRead() lives
+  // there, not in the HardwareSerial base class.
+  template <class SerialPort>
+  void begin(SerialPort& port) {
     port_ = &port;
     port.begin(IBUS_BAUD);
     // The default 64-byte RX buffer holds only 2 frames (~15 ms). The OLED
@@ -124,7 +128,7 @@ class IbusReceiver {
     return true;
   }
 
-  HardwareSerial* port_ = nullptr;
+  Stream* port_ = nullptr;
   uint8_t rxExtra_[512];
   uint8_t buf_[FRAME_LEN];
   uint8_t pos_ = 0;
