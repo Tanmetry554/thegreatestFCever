@@ -248,12 +248,20 @@ from the loop.
 - **Signal level:** the Teensy outputs 3.3 V. SimonK ESCs (ATmega8 at 5 V) usually accept it, but it is
   near the input threshold. If an ESC does nothing during calibration while the others beep, the signal
   level is the first suspect.
-- **USB back-feed:** with only USB plugged in, the battery divider read ~5.6 V. USB is feeding the 5 V
-  rail, and from there the ESC power rail (most likely through a BEC: the Teensy's VUSB and VIN are
-  joined by default). That can keep the ESC chips half-powered from USB, which matters for calibration
-  (below). Permanent fixes: cut the VUSB-VIN pad on the underside of the Teensy 4.1 (then the Teensy runs
-  from VIN with USB only for data, and needs the BEC to run), or don't connect any ESC red wire and
-  feed the Teensy's VIN from the BEC through a Schottky diode. Until it's fixed, menu 13 warns about it.
+- **USB back-feed (confirmed):** with only USB plugged in, the battery divider reads ~5.6 V, and with the
+  LiPo pulled while USB was connected the **motors spun on USB power**. The Teensy's USB 5 V is joined to
+  VIN by default, and from VIN it flows backwards through the BEC into the LiPo/ESC power rail. Besides
+  running motors, that pushes motor current through the USB port, the Teensy and the BEC backwards.
+  **Fix:** a Schottky diode (1N5819 / SS34 class, ≥ 1 A) in the BEC's 5 V line to the Teensy:
+  anode on the BEC side, cathode (striped end) on Teensy VIN. Put the receiver's + on the Teensy VIN side
+  so it still works on USB alone. Check: with USB only, menu 13 should report the ESC rail near 0 V and
+  FC_SensorTest should show "Battery: not connected". (Cutting the VUSB-VIN pad also blocks it, but then
+  the Teensy is dead on USB alone, which breaks menu 13's "USB in, LiPo out" step.)
+  Until it's fixed: unplug **USB first**, then the LiPo.
+- Software side, since this was seen: FC_SensorTest sends ESC pulses only while a LiPo is connected (pins
+  held low otherwise; a running test is aborted with "LiPo removed"), and menu 13 turns the signal off
+  when it finishes. That keeps the ESCs from being armed and driven while back-fed, but USB still
+  powers the ESC chips until the diode is in.
 
 ### ESC calibration (FC_Calibration menu 13)
 
@@ -286,8 +294,9 @@ Safety built into menu 13:
 
 ### FC_SensorTest with PWM
 
-- The stop pulse (1000 µs) is output from the first line of `setup()`, so the ESCs arm when the LiPo goes
-  in. Motor tests wait `ESC_ARM_TIME_MS` (4 s) after the LiPo appears.
+- The stop pulse (1000 µs) is output whenever a LiPo is connected (checked at boot and every 100 ms), so
+  the ESCs arm when it goes in. With the LiPo out the pins are held low. Motor tests wait
+  `ESC_ARM_TIME_MS` (4 s) after the LiPo appears.
 - Commands are 0-1000 = 0-100 % of the range (pulse = 1000 µs + command). Single-motor test 10 %
   (1100 µs), all-motor sweep and RC test max 20 % (1200 µs). The telemetry prints the actual pulse widths.
 - **Watchdog.** With DShot, a hung sketch stopped sending frames and the ESCs stopped. PWM hardware
@@ -296,4 +305,32 @@ Safety built into menu 13:
   the timer interrupt forces all four outputs to 1000 µs, and the test is aborted
   ("Loop stall: watchdog"). It doesn't help if interrupts themselves stop; a Teensy crash reboots it,
   and the pins then go quiet, which SimonK treats as signal loss (motor stops after ~1 s).
+
+### Motor layout and spin direction (quad X, props-in)
+
+```
+           FRONT
+   M1 (FL)       M4 (FR)
+     CW            CCW
+          \     /
+           [FC]
+          /     \
+     CCW           CW
+   M2 (RL)       M3 (RR)
+           REAR
+```
+
+Directions are as seen **from above**. Diagonal motors spin the same way: M1 + M3 clockwise, M2 + M4
+counter-clockwise. This is the standard quad-X "props-in" layout (same as Betaflight and ArduPilot
+defaults): the front props sweep inward toward the nose.
+
+- Check each one with FC_SensorTest `1`-`4` (props off, a strip of tape on the bell makes it easy to
+  see) and confirm the number matches the corner.
+- Wrong direction: swap **any two** of the three motor-to-ESC wires.
+- Props: CW props on M1/M3, CCW props on M2/M4. The leading edge (the thicker, rounded edge) leads in
+  the spin direction; the prop must push air **down**. Self-tightening prop nuts/threads must match the
+  motor's direction so spinning tightens them.
+- For the future mixer: CW props twist the frame CCW and vice versa, so yaw right (nose clockwise
+  seen from above) = speed up M2 + M4 (CCW), slow M1 + M3 (CW). Roll right = left side (M1, M2) up,
+  right side (M3, M4) down. Pitch nose-down = rear (M2, M3) up, front (M1, M4) down.
 

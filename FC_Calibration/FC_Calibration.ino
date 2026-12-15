@@ -19,9 +19,9 @@
 // Each step saves immediately when it succeeds. A failed step leaves
 // the previously stored values untouched.
 //
-// ESC signal pins stay LOW (no signal) until menu 13 runs. With a LiPo
-// plugged in, the ESCs therefore never arm here and may beep periodically.
-// That is expected.
+// ESC signal pins stay LOW (no signal) except during menu 13, which turns
+// the signal off again when it ends. With a LiPo plugged in, the ESCs
+// therefore don't arm here and may beep periodically. That is expected.
 // =====================================================================
 
 #include <Arduino.h>
@@ -83,6 +83,7 @@ constexpr uint32_t ESC_UNPLUGGED_MS    = 3000;   // LiPo out this long before th
 constexpr uint32_t ESC_PLUG_TIMEOUT_MS = 60000;  // wait this long for the LiPo to be plugged / unplugged
 constexpr uint32_t ESC_HIGH_MAX_MS     = 15000;  // full-throttle signal drops to stop by itself after this
 constexpr uint32_t ESC_LIPO_LOST_MS    = 300;    // rail below BATT_PRESENT_V this long = LiPo pulled
+constexpr uint32_t ESC_STOP_HOLD_MS    = 4000;   // stop pulse held at least this long (SimonK saves, arms)
 
 // =====================================================================
 // HARDWARE
@@ -1751,6 +1752,7 @@ void escCalibration() {
 
   // 5. Stop pulse: the ESCs store it as the low point and arm.
   escs.setAllUs(ESC_MIN_US);
+  const uint32_t stopStartMs = millis();
   setRGB(false, false, true);
   if (timedOut) Serial.println(F("No Enter within 15 s: dropped to STOP anyway."));
   Serial.println(F("\nSignal: 1000 us (STOP). Listen: the STOP confirmation (SimonK: two beeps),"));
@@ -1765,7 +1767,15 @@ void escCalibration() {
     fail("ESC calibration not confirmed");
     escCalibrationTips();
   }
-  Serial.println(F("The ESCs are ARMED now (stop pulse). Unplug the LiPo before handling the quad."));
+  // Give SimonK time to write the low point to its EEPROM, then turn the signal
+  // off: nothing here needs armed ESCs, and an armed ESC kept alive by USB
+  // back-feed after the LiPo is pulled was seen spinning the motors.
+  while (millis() - stopStartMs < ESC_STOP_HOLD_MS) {
+    rc.update();
+    delay(10);
+  }
+  escs.noSignal();
+  Serial.println(F("ESC signal is OFF now. With no signal the ESCs cannot drive a motor (they may beep now and then)."));
   Serial.println(F("To run 13 again, unplug the LiPo AND USB first."));
 }
 

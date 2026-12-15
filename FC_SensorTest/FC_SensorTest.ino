@@ -11,8 +11,10 @@
 // kill switch: motor tests need it ON, and flipping it OFF (or losing the
 // signal) stops the motors.
 // ESCs: SimonK, standard PWM (1000 us stop .. 2000 us full, 400 Hz) on pins
-// 1, 8, 14, 15. The stop pulse is sent from power-up so the ESCs arm when the
-// LiPo goes in. Motor tests need FC_Calibration menu 13 (ESC calibration) done.
+// 1, 8, 14, 15. The stop pulse is sent only while a LiPo is connected (so the
+// ESCs arm when it goes in); with the LiPo out the pins are held low (no
+// signal), because USB back-feed can otherwise power and run the ESCs.
+// Motor tests need FC_Calibration menu 13 (ESC calibration) done.
 //
 // Serial Monitor: 115200 baud, line ending = "Newline".
 //   t      full test: motor 1..4 one at a time, then all-motor sweep
@@ -129,6 +131,7 @@ IbusReceiver rc;  // FlySky iBUS on Serial5 (pin 21)
 
 // Declared here (default argument lives only here) so it can be called before its definition.
 bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
+void abortTest(const char* reason, uint32_t now);  // used by updateBattery() before its definition
 
 CalibrationData  calData;
 CalLoadResult    calLoad = CalLoadResult::EMPTY;
@@ -520,7 +523,16 @@ void updateBattery(uint32_t now) {
   }
 
   const bool present = batt.volts >= BATT_PRESENT_V;
-  if (present && !batt.present) batt.presentSinceMs = now;
+  if (present && !batt.present) {
+    batt.presentSinceMs = now;
+    if (!escs.running()) escs.begin();  // LiPo in: stop pulse, the ESCs arm
+  }
+  if (!present && batt.present) {
+    // LiPo out: no signal at all. With the stop pulse still running, ESCs kept
+    // alive by USB back-feed were seen spinning the motors on USB power.
+    if (motorsRunning()) abortTest("LiPo removed", now);
+    escs.noSignal();
+  }
   batt.present = present;
 }
 
@@ -1053,14 +1065,16 @@ void setup() {
   while (!Serial && millis() - t0 < 1500) {
   }
 
-  // ESCs first: the stop pulse from the start, so they arm as soon as the
-  // LiPo is connected and never see a stray pulse.
-  escs.begin();
+  // ESCs first: no signal, then the stop pulse straight away if a LiPo is
+  // already connected (they arm). With USB only they get no signal until the
+  // LiPo goes in (updateBattery starts it then).
+  escs.beginNoSignal();
+  batteryInit();
+  if (readBatteryUncalibrated() >= BATT_PRESENT_V) escs.begin();
   escWatchdogTimer.begin(escWatchdogIsr, ESC_WATCHDOG_US);
 
   ledInit();
   setRGB(false, false, false);
-  batteryInit();
 
   calLoad = loadCalibration(calData);
   const bool droppedOldImu = dropOldImuCalibration(calData);
@@ -1145,8 +1159,9 @@ void setup() {
                   rcFailsafeText(rcCal.failsafe));
   }
   if (rcKillSwitch()) Serial.printf("  RC ARM switch (CH%d) is the motor kill switch.\n", rcCal.armChannel + 1);
-  Serial.printf("ESCs: PWM %lu Hz on pins %d/%d/%d/%d, stop pulse %d us\n", (unsigned long)ESC_PWM_HZ, PIN_ESC[0],
-                PIN_ESC[1], PIN_ESC[2], PIN_ESC[3], ESC_MIN_US);
+  Serial.printf("ESCs: PWM %lu Hz on pins %d/%d/%d/%d, stop pulse %d us %s\n", (unsigned long)ESC_PWM_HZ, PIN_ESC[0],
+                PIN_ESC[1], PIN_ESC[2], PIN_ESC[3], ESC_MIN_US,
+                escs.running() ? "(sending)" : "(no signal until the LiPo is connected)");
   Serial.printf("OLED: %s\n", oledAvailable ? "READY" : "NOT DETECTED");
   Serial.printf("Motor auto-start: %s\n", AUTO_START_MOTOR_TEST ? "ON" : "OFF (command + confirm)");
   Serial.println(F("REMOVE ALL PROPELLERS BEFORE ANY MOTOR TEST."));
