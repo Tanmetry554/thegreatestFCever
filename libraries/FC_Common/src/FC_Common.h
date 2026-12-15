@@ -47,6 +47,13 @@ constexpr uint8_t PIN_IMU_INT1 = 22;   // LSM6DSO data-ready (no pull-up: must b
 // why motor 4 moved from pin 17 (its DShot pin) to pin 15.
 constexpr uint8_t PIN_ESC[4] = {1, 8, 14, 15};
 
+// Motor layout: quad X, "props-out". Seen from above:
+//   M1 front-left  CCW      M4 front-right CW
+//   M2 rear-left   CW       M3 rear-right  CCW
+// Diagonals spin the same way. For the future mixer: yaw right (nose clockwise
+// seen from above) = speed up the CCW motors (M1, M3), slow the CW ones (M2, M4).
+constexpr bool MOTOR_SPIN_CW[4] = {false, true, false, true};
+
 // DFRobot SEN0694: now used for its magnetometer only.
 constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
 // SEN0694 operating mode: false = normal, true = high performance.

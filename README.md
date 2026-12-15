@@ -306,31 +306,31 @@ Safety built into menu 13:
   ("Loop stall: watchdog"). It doesn't help if interrupts themselves stop; a Teensy crash reboots it,
   and the pins then go quiet, which SimonK treats as signal loss (motor stops after ~1 s).
 
-### Motor layout and spin direction (quad X, props-in)
+### Motor layout and spin direction (quad X, props-out) — CHOSEN LAYOUT
 
 ```
            FRONT
    M1 (FL)       M4 (FR)
-     CW            CCW
+     CCW           CW
           \     /
            [FC]
           /     \
-     CCW           CW
+     CW            CCW
    M2 (RL)       M3 (RR)
            REAR
 ```
 
-Directions are as seen **from above**. Diagonal motors spin the same way: M1 + M3 clockwise, M2 + M4
-counter-clockwise. This is the standard quad-X "props-in" layout (same as Betaflight and ArduPilot
-defaults): the front props sweep inward toward the nose.
+Directions are as seen **from above**. Diagonal motors spin the same way: **M1 + M3 counter-clockwise,
+M2 + M4 clockwise**. This is quad-X "props-out" (the reverse of the Betaflight/ArduPilot default): the
+front props sweep outward, away from the nose. It's recorded in code as `MOTOR_SPIN_CW` in `FC_Common.h`.
 
 - Check each one with FC_SensorTest `1`-`4` (props off, a strip of tape on the bell makes it easy to
   see) and confirm the number matches the corner.
 - Wrong direction: swap **any two** of the three motor-to-ESC wires.
-- Props: CW props on M1/M3, CCW props on M2/M4. The leading edge (the thicker, rounded edge) leads in
-  the spin direction; the prop must push air **down**. Self-tightening prop nuts/threads must match the
-  motor's direction so spinning tightens them.
-- For the future mixer: CW props twist the frame CCW and vice versa, so yaw right (nose clockwise
-  seen from above) = speed up M2 + M4 (CCW), slow M1 + M3 (CW). Roll right = left side (M1, M2) up,
-  right side (M3, M4) down. Pitch nose-down = rear (M2, M3) up, front (M1, M4) down.
+- Props: **CCW props on M1/M3, CW props on M2/M4**. The prop must push air **down**. Self-tightening
+  prop nuts/threads must match the motor's direction so spinning tightens them.
+- For the future mixer: a prop's drag twists the frame the opposite way to its spin, so **yaw right**
+  (nose clockwise seen from above) = speed up **M1 + M3** (CCW), slow **M2 + M4** (CW).
+  Roll right = left side (M1, M2) up, right side (M3, M4) down. Pitch nose-down = rear (M2, M3) up,
+  front (M1, M4) down. (Roll/pitch don't depend on spin direction; only yaw does.)
 
