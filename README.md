@@ -9,6 +9,7 @@ thegreatestFCever/
 │   └── src/FC_Common.h         pin map, EEPROM calibration record + CRC, correction pipeline
 │   └── src/FC_Madgwick.h       Madgwick AHRS that takes a measured dt
 │   └── src/FC_RC.h             FlySky iBUS decoder, receiver calibration record, stick decoding
+│   └── src/FC_Motors.h         PWM output for the SimonK ESCs (1000-2000 us, 400 Hz) + watchdog
 ├── FC_Calibration/             calibration tool, writes EEPROM
 └── FC_SensorTest/              your bench test, refined, reads EEPROM
 ```
@@ -18,20 +19,22 @@ thegreatestFCever/
 1. Copy `libraries/FC_Common` into your Arduino sketchbook `libraries/` folder
    (e.g. `Documents/Arduino/libraries/FC_Common`). Restart the IDE.
    PlatformIO: put it in the project's `lib/` folder.
-2. Keep the libraries you already use: DShot, DFRobot_Multi_DOF_IMU, Adafruit GFX / SSD1306 / DPS310.
+2. Keep the libraries you already use: DFRobot_Multi_DOF_IMU, Adafruit GFX / SSD1306 / DPS310.
+   The DShot library is no longer used (ESCs are PWM now, through the Teensy core's `analogWrite`).
    The old `MadgwickAHRS` library is no longer needed.
 3. Serial Monitor: 115200 baud, line ending **Newline**.
 
 ### Order of use
 
 1. Flash **FC_Calibration**. Run `2` (accel 6-point) → `3` (level) → `1` (gyro) → `4` (mag) → `9` (mag alignment)
-   → `5` (battery) → `11` (receiver) → `6` (live check) → `12` (receiver monitor).
+   → `5` (battery) → `11` (receiver) → `13` (ESC calibration, props off) → `6` (live check) → `12` (receiver monitor).
    `10` is an optional gyro scale check (flat 360° turn, mag as reference).
-2. Flash **FC_SensorTest**. It loads the calibration at boot and shows `Cal G A L M B` on the OLED
+2. Flash **FC_SensorTest**. It loads the calibration at boot and shows `Cal G A L M B E` on the OLED
    (`+` stored, `-` missing, `*` = gyro bias measured fresh at this boot).
 3. Motor tests now run only on command: `t` (full), `1`–`4` (single), `a` (sweep), `p` (RC throttle),
    then `y` to confirm. Any key while running stops all motors. Once menu 11 has set an ARM switch, that
    switch must be ON for `t`/`1`–`4`/`a`, and flipping it OFF or losing the receiver stops the motors.
+   Motor tests are refused until menu 13 (ESC calibration) has been done.
 
 The same EEPROM record is read by both sketches through `FC_Common.h`. If you ever change
 `CalibrationData`, bump `CAL_VERSION`; old data is then rejected rather than misread.
@@ -41,14 +44,14 @@ The same EEPROM record is read by both sketches through `FC_Common.h`. If you ev
 | Problem in the original | Fix |
 |---|---|
 | **Madgwick integrated with a fixed 1/1000 s.** `ahrsFilter.begin(1000)` assumes exactly 1 kHz. The module actually delivers ~45 Hz through `get9dofData()` (see below), so every gyro step was integrated about 20x too small. | `FC_Madgwick.h` takes the measured dt each update. Verified: 90 dps for 1 s with jittered dt integrates to 90.00°. |
-| **Motors spun up automatically 3 s after power-on.** Plug in a LiPo with props on and they spin. | Command + `y` confirmation. Start is refused with no LiPo, ESCs armed less than 3 s, frame tilted >30°, or frame moving. `AUTO_START_MOTOR_TEST` brings the old behaviour back if you really want it. |
+| **Motors spun up automatically 3 s after power-on.** Plug in a LiPo with props on and they spin. | Command + `y` confirmation. Start is refused with no LiPo, ESCs armed less than 4 s, frame tilted >30°, or frame moving. `AUTO_START_MOTOR_TEST` brings the old behaviour back if you really want it. |
 | No way to stop a test. | Any serial key stops it. It also auto-aborts on gyro >150 dps, tilt change >20°, battery <9.6 V for 500 ms, or IMU lost. |
 | Mag fused raw. An uncalibrated mag makes yaw meaningless and pulls roll/pitch too. The F330 bottom plate is the PDB, so motor current sits right under the sensor. | Mag is used only when calibrated, only when \|m\| is within 25% of the calibrated field, and not while motors spin (`USE_MAG_WHILE_MOTORS`). |
 | `dps.readAltitude()` does a second SPI read to get a pressure you already had. | Altitude computed from the sample already read. |
 | Baro reference tracking pulled the reference toward the reading whenever altitude was within 0.5 m, hiding noise and drift near the ground (why it looked steady at level and noisy when raised). | Removed. Altitude now comes from a baro + accelerometer estimator (see "Altitude estimation" below). |
 | Battery pin used `INPUT`. Teensy 4 pins have a keeper circuit that skews high-impedance analog sources (your divider is ~8.7 kΩ). | `INPUT_DISABLE`, hardware averaging, EMA filter, calibration scale. |
-| "USB only ≈ 5 V" LED branch. With USB only the divider sees 0 V, not 5 V, because it hangs off LiPo+. It worked by accident. | Explicit "no LiPo" state below 5 V. ESC arming timer starts when the LiPo appears. |
-| DShot timing on `millis()` (±1 ms jitter). | `micros()`-based, and zero frames keep flowing during the blocking gyro cal so ESCs stay armed. Because each IMU read blocks for ~10 ms, DShot frames actually go out ~80-90 times per second, not 1 kHz. |
+| "USB only ≈ 5 V" LED branch. With USB only the divider sees 0 V, not 5 V, because it hangs off LiPo+. It worked by accident. | Explicit "no LiPo" state below 8 V (USB alone was measured back-feeding ~5.6 V onto the divider, so 5 V was too low). ESC arming timer starts when the LiPo appears. |
+| DShot timing on `millis()` (±1 ms jitter). | DShot is gone: the ESCs are now SimonK PWM, generated by the Teensy's PWM hardware, so timing no longer depends on the loop at all (see "ESCs" below). |
 | IMU loop rate shown as an EMA of 1/dt. | Real successful reads per second, worst read time, error count, worst loop time. |
 | Serial prints could stall the loop if the monitor stops reading. | Prints only if `availableForWrite()` has room. |
 
@@ -86,9 +89,10 @@ If the board's X isn't the quad's nose, set `BOARD_YAW_DEG`. If the mag's axes d
 ### Not verified — check on hardware
 
 - Not compiled against the real Teensy core. It was compiled and simulated on a PC against stub headers that copy the API
-  calls your original sketch already used (`sendThrottle(int,bool)`, `get9dofData`, `begin_SPI`, etc.).
+  calls your original sketch already used (`get9dofData`, `begin_SPI`, `analogWrite`, etc.).
 - Whether the DFRobot library already aligns BMM350 axes to BMI323 axes. Verify with option 6.
-- The DShot library's value range. The code keeps your assumption (0 = stop, 1–1999 = throttle).
+- The ESC pulse widths were checked in simulation only (the mock converts `analogWrite` values back to µs).
+  Put a scope or logic analyser on pins 1/8/14/15 if you have one: 400 Hz, 1000 µs at rest.
 - Abort thresholds (150 dps, 20°) are guesses for a props-off frame. Watch `|gyro|` in the test telemetry;
   if vibration alone gets near 150, raise it.
 
@@ -111,7 +115,7 @@ The module has its own microcontroller between the sensors and the bus, and the 
 Raising the I2C clock to 1 MHz doesn't change this; the delay dominates. What the code does about it:
 - `FC_Sen0694Fast.h` reads accel, gyro **and** mag in one 24-byte transaction (registers 0x0010–0x001B are
   contiguous), so 9-DOF costs one wait instead of two: ~96 Hz with the mag on every sample.
-- The read is split into start/finish, so FC_SensorTest's loop keeps running DShot, baro and serial during the wait.
+- The read is split into start/finish, so FC_SensorTest's loop keeps running the receiver, baro and serial during the wait.
 - The wait is `MAG_READ_WAIT_US` in FC_Common.h. A speed test on this module measured 7 ms as the shortest that
   still gives fresh, valid data (~127 samples/s; 1 ms and below returned corrupted data). The product page's
   6400 Hz is the BMI323 chip's internal rate, not the I2C rate.
@@ -214,4 +218,82 @@ sensor calibration):
 **FC_SensorTest:** the status shows frame rate, bad frames, CH1-10 and decoded sticks. The ARM switch is a
 motor kill switch (see above). `p` = RC throttle test: with the ARM switch OFF and throttle down send `p`,
 `y`, then flip ARM ON with throttle below 5 %; the stick drives all four motors up to `RC_TEST_MAX_COMMAND`
-(400 of 1999). ARM OFF ends it; signal loss, tilt, rotation, low battery, any key or a 2-minute limit stop it.
+(200 of 1000 = 20 % = 1200 µs). ARM OFF ends it; signal loss, tilt, rotation, low battery, any key or a 2-minute limit stop it.
+
+## ESCs (SimonK, PWM)
+
+The DShot ESCs were replaced with red SimonK ESCs, which take a standard servo pulse:
+**1000 µs = stop, 2000 µs = full throttle**, sent at **400 Hz** (SimonK accepts any rate as long as the
+pulse has ≥ 5 µs low time; 400 Hz leaves 500 µs). The pulses come from the Teensy's PWM timers, not
+from the loop.
+
+**Wiring:**
+
+| ESC | Teensy 4.1 | Note |
+|---|---|---|
+| Motor 1 signal | **pin 1** | unchanged |
+| Motor 2 signal | **pin 8** | unchanged |
+| Motor 3 signal | **pin 14** | unchanged |
+| Motor 4 signal | **pin 15** | **moved from 17** |
+| signal ground (black/brown) | Teensy GND | every ESC; the signal needs a common ground |
+| BEC + (red) | see below | at most one |
+
+- **Pin 17 has no hardware PWM on the Teensy 4.1** (neither does 16). It worked for DShot because DShot
+  used Serial4's TX. With PWM it would output nothing usable, so motor 4's signal wire must move to
+  **pin 15** (two pins down on the same side). `FC_Motors.h` refuses to compile if a PWM-less pin or a
+  pin already used by another device is put in `PIN_ESC` (`FC_Common.h`).
+- **Red BEC wires:** each red SimonK ESC has a 5 V BEC on its red wire. Connect **at most one** of them
+  (or none, if the Teensy and receiver already have a separate 5 V supply). Pull the red pin out of the
+  other three connectors and tape it. Several BECs in parallel fight each other.
+- **Signal level:** the Teensy outputs 3.3 V. SimonK ESCs (ATmega8 at 5 V) usually accept it, but it is
+  near the input threshold. If an ESC does nothing during calibration while the others beep, the signal
+  level is the first suspect.
+- **USB back-feed:** with only USB plugged in, the battery divider read ~5.6 V. USB is feeding the 5 V
+  rail, and from there the ESC power rail (most likely through a BEC: the Teensy's VUSB and VIN are
+  joined by default). That can keep the ESC chips half-powered from USB, which matters for calibration
+  (below). Permanent fixes: cut the VUSB-VIN pad on the underside of the Teensy 4.1 (then the Teensy runs
+  from VIN with USB only for data, and needs the BEC to run), or don't connect any ESC red wire and
+  feed the Teensy's VIN from the BEC through a Schottky diode. Until it's fixed, menu 13 warns about it.
+
+### ESC calibration (FC_Calibration menu 13)
+
+SimonK ships with a 1060-1860 µs range; every ESC needs to be taught 1000-2000 µs once, or the four
+motors run at different speeds for the same command. The range is stored in each ESC's own EEPROM;
+the FC only stores a flag (`CAL_ESC`) so FC_SensorTest knows it was done and refuses motor tests until then.
+
+1. **Props off.** Teensy on USB. Type `13`, then `ESC`.
+2. Unplug the LiPo when told (it waits until the rail has read below 8 V for 3 s).
+3. The signal goes to **2000 µs (full)**. Plug in the LiPo.
+4. The ESCs play the rising startup tune, then **one beep** (SimonK: full-throttle point saved; some
+   clones beep twice). **Press Enter as soon as you hear it.** If you don't, it drops to stop after 15 s
+   by itself. On clones with Hobbywing-style firmware, waiting too long enters their programming menu,
+   so don't wait.
+5. The signal goes to **1000 µs (stop)**: **two beeps** (stop point saved), then the arming beep.
+6. Answer `y` only if all four ESCs beeped at both steps and no motor spun. That saves the flag.
+
+Safety built into menu 13:
+- The ESC pins stay LOW (no signal at all) from boot until step 3, so the ESCs cannot arm beforehand.
+- The first pulse they ever see after powering up is full throttle, so SimonK enters calibration instead
+  of running the motor. The one way this goes wrong is the USB back-feed above: an ESC chip kept alive
+  by USB that already armed during an earlier FC_SensorTest run takes 2000 µs as full power the
+  moment the LiPo goes in. That's why menu 13 asks whether USB was unplugged since FC_SensorTest ran
+  when it sees back-feed, and why props must be off.
+- Enter at any point drops the signal (off before the LiPo is in, stop after). Pulling the LiPo
+  mid-way turns the signal off.
+- It runs once per boot. To repeat it, unplug the LiPo and USB first.
+- SimonK skips calibration after a brown-out reset. If you get the tune but never the full-throttle
+  beep, unplug everything for a few seconds and try again.
+
+### FC_SensorTest with PWM
+
+- The stop pulse (1000 µs) is output from the first line of `setup()`, so the ESCs arm when the LiPo goes
+  in. Motor tests wait `ESC_ARM_TIME_MS` (4 s) after the LiPo appears.
+- Commands are 0-1000 = 0-100 % of the range (pulse = 1000 µs + command). Single-motor test 10 %
+  (1100 µs), all-motor sweep and RC test max 20 % (1200 µs). The telemetry prints the actual pulse widths.
+- **Watchdog.** With DShot, a hung sketch stopped sending frames and the ESCs stopped. PWM hardware
+  keeps repeating the last pulse forever, so a hang would leave the motors spinning. An `IntervalTimer`
+  checks every 10 ms that the loop is still running. If it stalls for 100 ms with a motor above stop,
+  the timer interrupt forces all four outputs to 1000 µs, and the test is aborted
+  ("Loop stall: watchdog"). It doesn't help if interrupts themselves stop; a Teensy crash reboots it,
+  and the pins then go quiet, which SimonK treats as signal loss (motor stops after ~1 s).
+

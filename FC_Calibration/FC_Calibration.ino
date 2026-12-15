@@ -12,12 +12,16 @@
 //  11. Receiver (FlySky iBUS on Serial5 / pin 21): stick mapping, ranges,
 //      arm switch, and what the receiver does on signal loss (failsafe).
 //      Stored in its own EEPROM record (FC_RC.h).
+//  13. ESC throttle calibration (SimonK, PWM): teaches all four ESCs
+//      1000 us = stop, 2000 us = full. The range is stored in the ESCs;
+//      the FC only records that it was done (CAL_ESC flag).
 //
 // Each step saves immediately when it succeeds. A failed step leaves
 // the previously stored values untouched.
 //
-// No DShot output here. With a LiPo plugged in, the ESCs get no signal
-// and will beep periodically. That is expected.
+// ESC signal pins stay LOW (no signal) until menu 13 runs. With a LiPo
+// plugged in, the ESCs therefore never arm here and may beep periodically.
+// That is expected.
 // =====================================================================
 
 #include <Arduino.h>
@@ -34,6 +38,7 @@
 #include <FC_Sen0694Fast.h>
 #include <FC_LSM6DSO.h>
 #include <FC_RC.h>
+#include <FC_Motors.h>
 #include <SPI.h>
 
 using namespace fc;
@@ -73,6 +78,12 @@ constexpr uint16_t RC_SHORT_SPAN_US   = 900;   // warn if a stick spans less tha
 constexpr uint16_t RC_CROSS_MAX_US    = 150;   // while holding one stick, others may drift this much
 constexpr uint16_t RC_FAILSAFE_MARGIN = 30;    // failsafe throttle must be this far below the normal minimum
 
+constexpr float    ESC_BACKFEED_V      = 1.5f;   // LiPo rail above this with the LiPo out = fed from USB
+constexpr uint32_t ESC_UNPLUGGED_MS    = 3000;   // LiPo out this long before the full signal (ESC caps drain)
+constexpr uint32_t ESC_PLUG_TIMEOUT_MS = 60000;  // wait this long for the LiPo to be plugged / unplugged
+constexpr uint32_t ESC_HIGH_MAX_MS     = 15000;  // full-throttle signal drops to stop by itself after this
+constexpr uint32_t ESC_LIPO_LOST_MS    = 300;    // rail below BATT_PRESENT_V this long = LiPo pulled
+
 // =====================================================================
 // HARDWARE
 // =====================================================================
@@ -81,6 +92,8 @@ DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
 Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
 Lsm6dso lsm;                                 // accel + gyro
 IbusReceiver rc;                             // FlySky iBUS on Serial5 (pin 21)
+PwmMotors escs;                              // SimonK ESCs on pins 1, 8, 14, 15 (no signal until menu 13)
+bool escSignalUsed = false;                  // menu 13 has sent ESC pulses since boot
 
 // Declared here (default argument lives only here) so it can be called before its definition.
 bool configureImu(bool highPerf = IMU_HIGH_PERFORMANCE);
@@ -1577,6 +1590,186 @@ void rcMonitor() {
 }
 
 // =====================================================================
+// 13. ESC THROTTLE CALIBRATION (SimonK, PWM)
+// =====================================================================
+float readRailV() { return corr.battery(readBatteryUncalibrated()); }
+
+// Non-blocking: true once a full line (Enter, with or without text) arrived.
+bool serialLineReceived() {
+  while (Serial.available()) {
+    const char c = (char)Serial.read();
+    if (c == '\n' && lastCharWasCR) {  // LF of a CRLF pair
+      lastCharWasCR = false;
+      continue;
+    }
+    lastCharWasCR = (c == '\r');
+    if (c == '\r' || c == '\n') return true;
+  }
+  return false;
+}
+
+void escCalibrationTips() {
+  Serial.println(F("If it did not work:"));
+  Serial.println(F(" - No startup tune at all: that ESC gets no LiPo power."));
+  Serial.println(F(" - Tune but no FULL beep: the ESC did not see the signal. Check its signal wire, and its"));
+  Serial.println(F("   signal GROUND to a Teensy GND. Or it browned out on USB back-feed (README)."));
+  Serial.println(F(" - Motor spun instead: that ESC was already armed. Power-cycle everything, retry."));
+  Serial.println(F(" - Only some ESCs beeped: check those signal pins (1, 8, 14, 15)."));
+}
+
+void escCalibration() {
+  Serial.println(F("\n[13] ESC THROTTLE CALIBRATION (SimonK, PWM 1000-2000 us)"));
+  if (escSignalUsed) {
+    fail("ESC signal already used this boot");
+    Serial.println(F("Unplug the LiPo AND USB, wait 5 s, reconnect USB, then run 13 again."));
+    return;
+  }
+  Serial.println(F("Teaches all four ESCs that 1000 us = stop and 2000 us = full throttle."));
+  Serial.println(F("Before you start:"));
+  Serial.println(F(" - PROPELLERS OFF. The ESCs get a FULL-THROTTLE signal during this."));
+  Serial.println(F(" - ESC signal wires on pins 1, 8, 14, 15 (motor 4 moved from 17 to 15: pin 17 has no PWM)."));
+  Serial.println(F(" - Teensy on USB. LiPo UNPLUGGED."));
+  Serial.println(F("Sequence: signal goes to FULL -> you plug in the LiPo -> ESCs play the startup tune and"));
+  Serial.println(F("beep to confirm FULL -> you press Enter -> signal goes to STOP -> ESCs beep to confirm"));
+  Serial.println(F("STOP and save. Enter at any point drops the signal (to STOP, or off before the LiPo is in)."));
+  Serial.println(F("Type ESC and press Enter to start, anything else cancels:"));
+  oledShow("ESC calibration", "PROPS OFF", "Type ESC to start");
+  char buf[16];
+  readLine(buf, sizeof(buf));
+  if (strcmp(buf, "ESC") != 0) {
+    Serial.println(F("Cancelled."));
+    return;
+  }
+
+  // 1. LiPo must be out long enough for the ESCs to power down.
+  if (readRailV() >= BATT_PRESENT_V) {
+    Serial.println(F("LiPo detected. Unplug it now (keep USB in). Enter = cancel."));
+    oledShow("ESC calibration", "Unplug the LiPo");
+  }
+  {
+    const uint32_t t0 = millis();
+    uint32_t outSince = 0;
+    for (;;) {
+      rc.update();
+      if (serialLineReceived()) {
+        Serial.println(F("Cancelled."));
+        return;
+      }
+      if (readRailV() < BATT_PRESENT_V) {
+        if (outSince == 0) outSince = millis();
+        if (millis() - outSince >= ESC_UNPLUGGED_MS) break;
+      } else {
+        outSince = 0;
+      }
+      if (millis() - t0 > ESC_PLUG_TIMEOUT_MS) {
+        fail("LiPo still connected");
+        return;
+      }
+      delay(20);
+    }
+  }
+
+  // 2. USB back-feed: the ESC chips might already be running.
+  const float rail = readRailV();
+  Serial.printf("ESC power rail with the LiPo out: %.2f V\n", rail);
+  if (rail > ESC_BACKFEED_V) {
+    Serial.println(F("WARNING: USB is feeding voltage into the ESC power rail. The ESC chips may be"));
+    Serial.println(F("running from USB right now. That is only safe if they have had NO throttle signal"));
+    Serial.println(F("since USB was plugged in: an ESC that already armed takes the full signal as FULL"));
+    Serial.println(F("POWER the moment the LiPo goes in. It can also make the calibration fail (SimonK"));
+    Serial.println(F("skips it after a brown-out reset). Permanent fix: see the README (VUSB-VIN pad /"));
+    Serial.println(F("BEC red wires)."));
+    Serial.println(F("Has USB been unplugged and plugged back in since FC_SensorTest last ran? (y/n)"));
+    if (!askYesNo()) {
+      Serial.println(F("Unplug USB, wait 5 s, plug it back in and run 13 again. Nothing was sent."));
+      return;
+    }
+  }
+
+  // 3. Full-throttle signal, then the LiPo.
+  flushInput();
+  escSignalUsed = true;
+  escs.begin(ESC_MAX_US);
+  setRGB(true, false, true);
+  Serial.println(F("\nSignal: 2000 us (FULL) on all four ESCs."));
+  Serial.println(F(">>> Plug in the LiPo now. <<<   (Enter = cancel, signal off)"));
+  oledShow("ESC cal: FULL", "Plug in the LiPo", "Enter = cancel");
+  {
+    const uint32_t t0 = millis();
+    uint32_t inSince = 0;
+    for (;;) {
+      rc.update();
+      if (serialLineReceived()) {
+        escs.noSignal();
+        Serial.println(F("Cancelled. Signal off."));
+        return;
+      }
+      if (readRailV() >= BATT_PRESENT_V) {
+        if (inSince == 0) inSince = millis();
+        if (millis() - inSince >= 200) break;
+      } else {
+        inSince = 0;
+      }
+      if (millis() - t0 > ESC_PLUG_TIMEOUT_MS) {
+        escs.noSignal();
+        fail("No LiPo within 60 s. Signal off.");
+        return;
+      }
+      delay(5);
+    }
+  }
+
+  // 4. ESCs power up seeing full throttle: wait for the user to hear the FULL beep.
+  Serial.printf("LiPo in (%.2f V). Listen: startup tune, then the FULL confirmation\n", readRailV());
+  Serial.println(F("(SimonK: one beep; some clones: beep-beep). Press Enter AS SOON AS you hear it."));
+  Serial.println(F("If a motor SPINS instead, press Enter immediately."));
+  oledShow("ESC cal: FULL", "Wait for the beep", "then press Enter");
+  bool timedOut = false;
+  {
+    const uint32_t t0 = millis();
+    uint32_t lowSince = 0;
+    for (;;) {
+      rc.update();
+      if (serialLineReceived()) break;
+      if (millis() - t0 > ESC_HIGH_MAX_MS) {
+        timedOut = true;
+        break;
+      }
+      if (readRailV() < BATT_PRESENT_V) {
+        if (lowSince == 0) lowSince = millis();
+        if (millis() - lowSince >= ESC_LIPO_LOST_MS) {
+          escs.noSignal();
+          fail("LiPo disconnected. Signal off.");
+          return;
+        }
+      } else {
+        lowSince = 0;
+      }
+      delay(2);
+    }
+  }
+
+  // 5. Stop pulse: the ESCs store it as the low point and arm.
+  escs.setAllUs(ESC_MIN_US);
+  setRGB(false, false, true);
+  if (timedOut) Serial.println(F("No Enter within 15 s: dropped to STOP anyway."));
+  Serial.println(F("\nSignal: 1000 us (STOP). Listen: the STOP confirmation (SimonK: two beeps),"));
+  Serial.println(F("then the arming beep."));
+  oledShow("ESC cal: STOP", "Listen for beeps", "Both heard? y/n");
+  flushInput();
+  Serial.println(F("Did ALL FOUR ESCs beep for both FULL and STOP, and no motor spun? (y/n)"));
+  if (askYesNo()) {
+    cal.flags |= CAL_ESC;
+    saveAndReport("ESC calibration");
+  } else {
+    fail("ESC calibration not confirmed");
+    escCalibrationTips();
+  }
+  Serial.println(F("The ESCs are ARMED now (stop pulse). Unplug the LiPo before handling the quad."));
+  Serial.println(F("To run 13 again, unplug the LiPo AND USB first."));
+}
+
+// =====================================================================
 // MENU
 // =====================================================================
 void printMenu() {
@@ -1595,7 +1788,8 @@ void printMenu() {
   Serial.printf("11  Receiver (iBUS)    [%s]%s\n", rcCalOk ? "done" : "    ",
                 (rcCalOk && !rcFailsafeDetectable(rcCal)) ? "  ! failsafe not detectable" : "");
   Serial.println(F("12  Receiver monitor"));
-  Serial.println(F(" Recommended order: 2, 3, 1, 4, 9, 5, 11, then 6 and 12 to verify."));
+  Serial.printf("13  ESC calibration    [%s]  PROPS OFF\n", corr.has(CAL_ESC) ? "done" : "    ");
+  Serial.println(F(" Recommended order: 2, 3, 1, 4, 9, 5, 11, 13, then 6 and 12 to verify."));
   Serial.println(F("===================================="));
   Serial.print(F("> "));
 
@@ -1651,6 +1845,7 @@ bool initMagModule() {
 }
 
 void setup() {
+  escs.beginNoSignal();  // ESC pins low: no signal, the ESCs cannot arm
   Serial.begin(115200);
   const uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 4000) {
@@ -1728,6 +1923,11 @@ void loop() {
     printMenu();
     return;
   }
+  if (strcmp(buf, "13") == 0) {
+    escCalibration();
+    printMenu();
+    return;
+  }
   switch (buf[0]) {
     case '1': calibrateGyro(); break;
     case '2': calibrateAccel(); break;
@@ -1741,7 +1941,7 @@ void loop() {
       printRcCalibration(Serial, rcCal, rcCalOk);
       break;
     case '8': {
-      Serial.println(F("Type ERASE to wipe all stored calibration (sensors AND receiver):"));
+      Serial.println(F("Type ERASE to wipe all stored calibration (sensors, receiver, ESC flag):"));
       char conf[16];
       readLine(conf, sizeof(conf));
       if (strcmp(conf, "ERASE") == 0) {

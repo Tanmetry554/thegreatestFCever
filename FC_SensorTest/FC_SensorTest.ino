@@ -10,14 +10,17 @@
 // Once FC_Calibration menu 11 has set an ARM switch, that switch is also a
 // kill switch: motor tests need it ON, and flipping it OFF (or losing the
 // signal) stops the motors.
+// ESCs: SimonK, standard PWM (1000 us stop .. 2000 us full, 400 Hz) on pins
+// 1, 8, 14, 15. The stop pulse is sent from power-up so the ESCs arm when the
+// LiPo goes in. Motor tests need FC_Calibration menu 13 (ESC calibration) done.
 //
 // Serial Monitor: 115200 baud, line ending = "Newline".
 //   t      full test: motor 1..4 one at a time, then all-motor sweep
 //   1..4   test a single motor
 //   a      all-motor sweep only
 //   p      RC throttle test: after y, flip the ARM switch ON with throttle down;
-//          the throttle stick then drives all 4 motors (capped at
-//          RC_TEST_MAX_COMMAND). ARM switch OFF ends it.
+//          the throttle stick then drives all 4 motors (full stick =
+//          RC_TEST_MAX_COMMAND, i.e. 20 %). ARM switch OFF ends it.
 //   y      confirm (after t / 1-4 / a / p)
 //   ANY key while motors run = immediate stop
 //   g      re-measure gyro bias (keep still)
@@ -30,9 +33,9 @@
 // =====================================================================
 
 #include <Arduino.h>
+#include <IntervalTimer.h>
 #include <SPI.h>
 #include <Wire.h>
-#include <DShot.h>
 
 #define IMU_COMM_I2C
 #include "DFRobot_Multi_DOF_IMU.h"
@@ -47,6 +50,7 @@
 #include <FC_LSM6DSO.h>
 #include <FC_AltEstimator.h>
 #include <FC_RC.h>
+#include <FC_Motors.h>
 
 using namespace fc;
 
@@ -56,14 +60,15 @@ using namespace fc;
 
 // Motor test
 constexpr bool     AUTO_START_MOTOR_TEST  = false;  // true = run the full test by itself once the start checks pass (no confirmation)
-constexpr int16_t  SINGLE_MOTOR_COMMAND   = 180;
-constexpr int16_t  ALL_MOTORS_MAX_COMMAND = 400;    // bench ceiling (library range 0..1999)
-constexpr int16_t  DSHOT_MAX_COMMAND      = 1999;
+// Commands are 0..MOTOR_CMD_MAX (1000) = 0..100 % of the calibrated range;
+// the pulse sent is 1000 us + command (100 -> 1100 us).
+constexpr int16_t  SINGLE_MOTOR_COMMAND   = 100;    // 10 %
+constexpr int16_t  ALL_MOTORS_MAX_COMMAND = 200;    // 20 %, bench ceiling
 
 // Start conditions / safety
 constexpr float    MIN_START_BATTERY_V   = 10.5f;   // 3.5 V/cell
 constexpr float    ABORT_BATTERY_V       = 9.6f;    // 3.2 V/cell, held for 500 ms
-constexpr uint32_t ESC_ARM_TIME_MS       = 3000;    // LiPo present + zero throttle this long first
+constexpr uint32_t ESC_ARM_TIME_MS       = 4000;    // LiPo present + stop pulse this long first (SimonK tune + arm beep)
 constexpr float    START_MAX_TILT_DEG    = 30.0f;
 constexpr float    START_MAX_GYRO_DPS    = 10.0f;
 constexpr float    ABORT_GYRO_DPS        = 150.0f;  // quad rotating = props on / not held down
@@ -98,7 +103,7 @@ constexpr float    BARO_DISPLAY_ALPHA        = 0.15f;  // baro-only smoothing, p
 // Scheduling
 constexpr uint32_t IMU_LOST_MS       = 50;    // no LSM6DSO sample for this long = IMU lost
 constexpr uint32_t MAG_STALE_MS      = 100;   // don't fuse a magnetometer reading older than this
-constexpr uint32_t DSHOT_PERIOD_US   = 1000;
+constexpr uint32_t ESC_WATCHDOG_US   = 10000; // watchdog check period (FC_Motors.h, MOTOR_WATCHDOG_MS)
 constexpr uint32_t BATTERY_PERIOD_MS = 100;
 constexpr uint32_t BARO_PERIOD_MS    = 20;
 constexpr uint32_t OLED_PERIOD_MS    = 250;
@@ -108,11 +113,8 @@ constexpr uint32_t TEST_TELEM_MS     = 200;
 // =====================================================================
 // HARDWARE OBJECTS
 // =====================================================================
-DShot esc1(&Serial1, DShotType::DShot600);  // pin 1
-DShot esc2(&Serial2, DShotType::DShot600);  // pin 8
-DShot esc3(&Serial3, DShotType::DShot600);  // pin 14
-DShot esc4(&Serial4, DShotType::DShot600);  // pin 17
-DShot* const escs[4] = {&esc1, &esc2, &esc3, &esc4};
+PwmMotors escs;               // SimonK ESCs, PWM on pins 1, 8, 14, 15
+IntervalTimer escWatchdogTimer;
 
 DFRobot_Multi_DOF_IMU_I2C imu(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IMU_I2C_ADDRESS);
 DFRobot_Multi_DOF_IMU::sSensorData_t rawAccel, rawGyro, rawMag;
@@ -235,7 +237,6 @@ struct MotorTest {
   bool rcArmed = false;     // 'p' test: ARM switch has been flipped ON with throttle down
 } mt;
 
-uint32_t lastDshotUs = 0;
 uint32_t lastBatteryMs = 0, lastBaroMs = 0, lastOledMs = 0, lastStatusMs = 0, lastTelemMs = 0;
 uint32_t windowStartMs = 0;
 uint32_t loopUsMaxWindow = 0, loopUsMax = 0, lastLoopUs = 0;
@@ -264,26 +265,19 @@ bool anyMotorSpinning() {
 }
 
 // =====================================================================
-// DSHOT
+// ESC OUTPUT (PWM)
 // =====================================================================
-void sendMotorCommands() {
-  for (int i = 0; i < 4; i++) {
-    escs[i]->sendThrottle(mt.cmd[i], false);
-  }
-}
-
-void serviceDshot() {
-  const uint32_t now = micros();
-  if (now - lastDshotUs < DSHOT_PERIOD_US) return;
-  lastDshotUs = now;
-  sendMotorCommands();
-}
+// The PWM hardware repeats the last pulse width by itself, so this only has
+// to run when a command changes (it skips unchanged outputs).
+void sendMotorCommands() { escs.setCommands(mt.cmd); }
 
 void stopAllMotors() {
   for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
-  sendMotorCommands();
-  lastDshotUs = micros();
+  escs.stop();
 }
+
+// IntervalTimer ISR: forces the stop pulse if the loop stops running.
+void escWatchdogIsr() { escs.watchdogIsr(); }
 
 // =====================================================================
 // IMU (LSM6DSO) AND MAGNETOMETER (SEN0694)
@@ -360,7 +354,7 @@ void serviceMag() {
   fastMag.start();
 }
 
-// Blocking. Keeps DShot alive (zero throttle) while it runs so the ESCs stay armed.
+// Blocking. The ESCs keep getting the stop pulse from the PWM hardware meanwhile.
 bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
   double mean[3] = {0, 0, 0}, m2[3] = {0, 0, 0};
   double aMean = 0, aM2 = 0;
@@ -368,7 +362,6 @@ bool measureGyroBias(float biasOut[3], uint32_t durationMs) {
   const uint32_t start = millis();
 
   while (millis() - start < durationMs) {
-    serviceDshot();
     rc.update();  // keep the receiver's serial buffer drained
     float a[3], g[3];
     if (!lsm.readIfReady(a, g, nullptr)) continue;
@@ -570,6 +563,7 @@ const char* rcStartBlocker(bool rcThrottleTest) {
 // MOTOR TEST
 // =====================================================================
 const char* startBlocker(uint32_t now) {
+  if (!corr.has(CAL_ESC)) return "ESCs not calibrated";
   if (!imuS.available) return "IMU not available";
   if (millis() - imuS.lastSampleMs > IMU_LOST_MS) return "IMU not sampling";
   if (!batt.present) return "No LiPo (USB only)";
@@ -649,7 +643,8 @@ void requestRcTest(uint32_t now) {
   mt.mode = TestMode::CONFIRM;
   mt.confirmStartMs = now;
   setMessage("Send y to confirm");
-  Serial.printf("\nRC throttle test requested: full stick = DShot %d of %d.\n", RC_TEST_MAX_COMMAND, DSHOT_MAX_COMMAND);
+  Serial.printf("\nRC throttle test requested: full stick = %d %% throttle (%d us).\n", RC_TEST_MAX_COMMAND / 10,
+                ESC_MIN_US + RC_TEST_MAX_COMMAND);
   Serial.println(F("PROPELLERS REMOVED? Send y within 10 s to start, anything else cancels."));
 }
 
@@ -705,8 +700,8 @@ void updateRcThrottleTest(uint32_t now) {
       mt.rcArmed = true;
       mt.phaseStartMs = now;
       setMessage("RC ARMED");
-      Serial.printf("\n>>> RC ARMED: throttle stick drives all 4 motors (full stick = %d). ARM OFF = stop. <<<\n",
-                    RC_TEST_MAX_COMMAND);
+      Serial.printf("\n>>> RC ARMED: throttle stick drives all 4 motors (full stick = %d us). ARM OFF = stop. <<<\n",
+                    ESC_MIN_US + RC_TEST_MAX_COMMAND);
     } else if (now - mt.runStartMs > RC_ARM_WAIT_MS) {
       endTest("Not armed: ended", "\nRC throttle test: not armed within 30 s, ended.");
     }
@@ -770,7 +765,7 @@ void updateMotorTest(uint32_t now) {
     return;
   }
 
-  thr = constrain(thr, (int16_t)0, DSHOT_MAX_COMMAND);
+  thr = constrain(thr, (int16_t)0, MOTOR_CMD_MAX);
   for (int i = 0; i < 4; i++) {
     mt.cmd[i] = (p.mask & (1 << i)) ? thr : 0;
   }
@@ -952,10 +947,10 @@ void updateOLED(uint32_t now) {
   display.print(line);
 
   display.setCursor(0, 45);
-  snprintf(line, sizeof(line), "Cal G%c A%c L%c M%c B%c",
+  snprintf(line, sizeof(line), "Cal G%c A%c L%c M%c B%c E%c",
            imuS.gyroBiasFromBoot ? '*' : (corr.has(CAL_GYRO) ? '+' : '-'),
            corr.has(CAL_ACCEL) ? '+' : '-', corr.has(CAL_LEVEL) ? '+' : '-',
-           corr.has(CAL_MAG) ? '+' : '-', corr.has(CAL_BATTERY) ? '+' : '-');
+           corr.has(CAL_MAG) ? '+' : '-', corr.has(CAL_BATTERY) ? '+' : '-', corr.has(CAL_ESC) ? '+' : '-');
   display.print(line);
 
   display.setCursor(0, 55);
@@ -1038,8 +1033,9 @@ void printStatus() {
 
 void printTestTelemetry() {
   if (!serialCanWrite(120)) return;
-  Serial.printf("[%s] cmd %4d %4d %4d %4d | bat %5.2fV | |gyro| %5.1f dps | R%+5.1f P%+5.1f",
-                mt.label, mt.cmd[0], mt.cmd[1], mt.cmd[2], mt.cmd[3], batt.volts,
+  Serial.printf("[%s] us %4u %4u %4u %4u | bat %5.2fV | |gyro| %5.1f dps | R%+5.1f P%+5.1f",
+                mt.label, (unsigned)escs.pulseUs(0), (unsigned)escs.pulseUs(1), (unsigned)escs.pulseUs(2),
+                (unsigned)escs.pulseUs(3), batt.volts,
                 imuS.gyroNormFilt, imuS.roll, imuS.pitch);
   if (mt.rcThrottle || rcKillSwitch()) {
     Serial.printf(" | RC thr %3.0f%% ARM %s%s", rcCmd.throttle * 100.0f, rcCmd.armSwitch ? "ON" : "off",
@@ -1056,6 +1052,11 @@ void setup() {
   const uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 1500) {
   }
+
+  // ESCs first: the stop pulse from the start, so they arm as soon as the
+  // LiPo is connected and never see a stray pulse.
+  escs.begin();
+  escWatchdogTimer.begin(escWatchdogIsr, ESC_WATCHDOG_US);
 
   ledInit();
   setRGB(false, false, false);
@@ -1116,7 +1117,7 @@ void setup() {
   batt.present = batt.volts >= BATT_PRESENT_V;
   batt.presentSinceMs = millis();
 
-  // Gyro bias (sends zero-throttle DShot frames while it runs)
+  // Gyro bias (ESCs keep getting the stop pulse meanwhile)
   if (imuS.available) runGyroBiasCal();
   resetAhrs();
 
@@ -1134,6 +1135,7 @@ void setup() {
     if (!corr.has(CAL_LEVEL)) Serial.println(F("  ! level trim not set"));
     if (!corr.has(CAL_MAG)) Serial.println(F("  ! mag not calibrated: AHRS runs 6-DOF, yaw will drift"));
     if (!corr.has(CAL_BATTERY)) Serial.println(F("  ! battery uses nominal resistor values"));
+    if (!corr.has(CAL_ESC)) Serial.println(F("  ! ESCs not calibrated: motor tests blocked until FC_Calibration 13 is done"));
   } else {
     Serial.println(F("  ! Run FC_Calibration first. Raw sensor values in use."));
   }
@@ -1143,6 +1145,8 @@ void setup() {
                   rcFailsafeText(rcCal.failsafe));
   }
   if (rcKillSwitch()) Serial.printf("  RC ARM switch (CH%d) is the motor kill switch.\n", rcCal.armChannel + 1);
+  Serial.printf("ESCs: PWM %lu Hz on pins %d/%d/%d/%d, stop pulse %d us\n", (unsigned long)ESC_PWM_HZ, PIN_ESC[0],
+                PIN_ESC[1], PIN_ESC[2], PIN_ESC[3], ESC_MIN_US);
   Serial.printf("OLED: %s\n", oledAvailable ? "READY" : "NOT DETECTED");
   Serial.printf("Motor auto-start: %s\n", AUTO_START_MOTOR_TEST ? "ON" : "OFF (command + confirm)");
   Serial.println(F("REMOVE ALL PROPELLERS BEFORE ANY MOTOR TEST."));
@@ -1151,7 +1155,6 @@ void setup() {
   const uint32_t nowUs = micros();
   imuS.lastTickUs = nowUs;
   imuS.lastSampleMs = millis();
-  lastDshotUs = nowUs;
   lastLoopUs = nowUs;
   windowStartMs = millis();
   rcS.framesAtWindow = rc.frames();  // don't count frames buffered during setup in the first rate
@@ -1176,10 +1179,17 @@ void loop() {
   }
   serviceMag();
   serviceRc();
+  escs.kick();
+  if (escs.tripped()) {
+    // The watchdog already forced the stop pulse from its ISR.
+    if (motorsRunning()) abortTest("Loop stall: watchdog", now);
+    for (int i = 0; i < 4; i++) mt.cmd[i] = 0;
+    escs.clearTrip();
+  }
 
   handleSerial(now);
   updateMotorTest(now);
-  serviceDshot();
+  sendMotorCommands();
 
   if (now - lastBatteryMs >= BATTERY_PERIOD_MS) {
     lastBatteryMs = now;

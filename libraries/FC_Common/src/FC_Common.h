@@ -22,7 +22,7 @@ namespace fc {
 // =====================================================================
 // HARDWARE MAP (Teensy 4.1)
 // =====================================================================
-// ESCs: Serial1 (pin 1), Serial2 (pin 8), Serial3 (pin 14), Serial4 (pin 17)
+// ESCs: SimonK, standard PWM 1000-2000 us @ 400 Hz on pins 1, 8, 14, 15 (motors 1-4, see FC_Motors.h)
 // IMU : LSM6DSO on SPI (CS 34, INT1 22, shared SCK 13 / MOSI 11 / MISO 12)
 // MAG : DFRobot SEN0694 on Wire (SDA 18 / SCL 19) @ 0x4A, magnetometer only
 // Baro: SPI   (CS 10, MOSI 11, MISO 12, SCK 13), DPS310
@@ -42,6 +42,11 @@ constexpr uint8_t PIN_OLED_SCL = 24;
 constexpr uint8_t PIN_IMU_CS   = 34;   // LSM6DSO chip select
 constexpr uint8_t PIN_IMU_INT1 = 22;   // LSM6DSO data-ready (no pull-up: must be low at power-up)
 
+// ESC signal pins, motor 1..4. Each must have hardware PWM: on Teensy 4.1
+// pins 16 and 17 do NOT (FC_Motors.h refuses to compile with them), which is
+// why motor 4 moved from pin 17 (its DShot pin) to pin 15.
+constexpr uint8_t PIN_ESC[4] = {1, 8, 14, 15};
+
 // DFRobot SEN0694: now used for its magnetometer only.
 constexpr uint8_t IMU_I2C_ADDRESS  = 0x4A;
 // SEN0694 operating mode: false = normal, true = high performance.
@@ -54,7 +59,7 @@ constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;
 
 // FlySky receiver iBUS "SERVO" port -> Teensy pin 21 (Serial5 RX). The sketches
 // call rc.begin(Serial5); if you move it, use another free UART's RX pin
-// (Serial1-4 carry DShot, Serial6 is pins 24/25 = OLED, Serial8 RX is pin 34 = IMU CS).
+// (pins 1/8/14/15 carry ESC PWM, Serial6 is pins 24/25 = OLED, Serial8 RX is pin 34 = IMU CS).
 constexpr uint8_t PIN_RC_RX = 21;
 
 // =====================================================================
@@ -68,7 +73,9 @@ constexpr float ADC_VREF           = 3.3f;
 constexpr int   ADC_BITS           = 12;
 constexpr float ADC_MAX_COUNTS     = 4095.0f;
 constexpr int   BATT_CELLS         = 3;
-constexpr float BATT_PRESENT_V     = 5.0f;   // below this, assume no LiPo (USB power only)
+// Below this, assume no LiPo (USB power only). USB alone was measured putting
+// ~5.6 V on this divider (back-fed through the 5 V supply), so 5 V was too low.
+constexpr float BATT_PRESENT_V     = 8.0f;
 
 // =====================================================================
 // SENSOR ORIENTATION
@@ -149,6 +156,9 @@ enum CalFlag : uint32_t {
   // records (measured on the SEN0694's accel/gyro) lack it, and those three
   // sections are then dropped; mag and battery calibration stay valid.
   CAL_IMU_LSM6DSO = 1UL << 5,
+  // ESC throttle range taught (FC_Calibration menu 13). The range itself lives
+  // in each ESC's own EEPROM; this flag only records that it was done.
+  CAL_ESC     = 1UL << 6,
 };
 
 struct CalibrationData {
@@ -429,6 +439,7 @@ inline void printCalibration(Print& out, const CalibrationData& c) {
   out.printf("             scale    : %.4f %.4f %.4f\n", c.magScale[0], c.magScale[1], c.magScale[2]);
   out.printf("             field %.1f uT, fit error %.2f %%\n", c.magFieldStrength, c.magFitErrorPct);
   out.printf("Battery [%s] scale    : %.4f\n", (c.flags & CAL_BATTERY) ? "OK" : "--", c.batteryScale);
+  out.printf("ESCs    [%s] throttle range 1000-2000 us taught\n", (c.flags & CAL_ESC) ? "OK" : "--");
   out.println(F("----------------------------"));
 }
 
