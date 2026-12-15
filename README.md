@@ -10,8 +10,10 @@ thegreatestFCever/
 │   └── src/FC_Madgwick.h       Madgwick AHRS that takes a measured dt
 │   └── src/FC_RC.h             FlySky iBUS decoder, receiver calibration record, stick decoding
 │   └── src/FC_Motors.h         PWM output for the SimonK ESCs (1000-2000 us, 400 Hz) + watchdog
+│   └── src/FC_Control.h        filters, rate PID, stick curves, quad-X mixer, gyro-bias calibrator
 ├── FC_Calibration/             calibration tool, writes EEPROM
-└── FC_SensorTest/              your bench test, refined, reads EEPROM
+├── FC_SensorTest/              your bench test, refined, reads EEPROM
+└── FC_Flight/                  the flight controller (see "Flight controller" at the end)
 ```
 
 ### Install
@@ -333,4 +335,139 @@ front props sweep outward, away from the nose. It's recorded in code as `MOTOR_S
   (nose clockwise seen from above) = speed up **M1 + M3** (CCW), slow **M2 + M4** (CW).
   Roll right = left side (M1, M2) up, right side (M3, M4) down. Pitch nose-down = rear (M2, M3) up,
   front (M1, M4) down. (Roll/pitch don't depend on spin direction; only yaw does.)
+
+## Flight controller (FC_Flight)
+
+`FC_Flight/FC_Flight.ino` flies the quad. It uses the same EEPROM calibration and libraries as the
+other two sketches. The magnetometer and barometer are not used yet: none of these modes needs heading or
+altitude.
+
+**The PID gains are starting values, not a tune for your quad.** They were checked in a closed-loop
+simulation (below) with an assumed airframe. Expect to adjust them on the real one.
+
+### Loop
+
+Everything runs on each LSM6DSO sample (~1.7 kHz):
+1. Gyro and accel are corrected with the EEPROM calibration and the gyro bias measured at boot.
+2. Filters: gyro 2nd-order 80 Hz (for the PIDs), accel 1st-order 15 Hz (for attitude), D-term 2nd-order 40 Hz.
+3. Madgwick attitude. The gyro is integrated unfiltered. The accel corrects it only while it reads within
+   0.15 g of 1 g.
+4. Mode logic → rate setpoints → rate PID per axis (D on the measured rate) → quad-X mixer → PWM.
+
+The mixer keeps every motor between idle and full. If the corrections need more range than is
+available, it scales them down together, and the I-term stops growing.
+
+### Modes (CH5, 3-position switch)
+
+| CH5 | Mode | Sticks do | Self-levels |
+|---|---|---|---|
+| low (~1000 µs) | **ANGLE** | set the tilt, full stick = 30° | yes |
+| mid (~1500 µs) | **HORIZON** | tilt near centre, rotation rate near full stick (can flip!) | near centre stick |
+| high (~2000 µs) | **ACRO** | set rotation rate, full stick = 200 °/s (expo 0.3) | no |
+
+Yaw is a rate in every mode: full stick = 150 °/s. Throttle is direct; there is no altitude hold.
+CH5 positions come from the min/max that menu 11 recorded for CH5. If you moved a switch onto CH5 after
+calibrating the receiver, **rerun FC_Calibration menu 11**, then check CH5 in menu 12.
+
+### Arming and disarming
+
+Arm with all of these: LiPo in for 4 s, throttle fully down, CH5 in ANGLE, quad level (< 25°) and still,
+and the attitude estimate agreeing with the accelerometer. Then flip the ARM switch **OFF → ON**.
+
+- A switch that was already ON never arms. A refused attempt prints why, and also shows it on the OLED.
+- **The props spin at idle (1080 µs) as soon as it arms.**
+- While the throttle is below 5 %, the motors stay at idle and nothing is corrected or integrated. That
+  keeps a landed quad from fighting the ground.
+
+It disarms (motors to 1000 µs at once) on any of these:
+- ARM switch OFF.
+- Any key in the Serial Monitor.
+- **Receiver failsafe.** With the throttle down it disarms at once. Otherwise it holds level at the last
+  throttle for 1 s, then cuts the motors and falls. There is no land mode yet.
+- **Crash.** Tilted past 80°, or rolling/pitching faster than 400 °/s, for 0.5 s in ANGLE (1.5 s in
+  HORIZON with the sticks centred). ACRO is never treated as a crash.
+- Throttle not raised within 10 s of arming.
+- The IMU stops, the LiPo is disconnected, or the loop stalls for 100 ms (watchdog).
+
+### LED
+
+| Colour | Meaning |
+|---|---|
+| fast blue blink | measuring gyro bias / attitude settling: keep still |
+| slow green blink | USB only, no LiPo |
+| slow red blink | disarmed, something blocks arming (Serial and OLED say what) |
+| solid green | ready to arm |
+| solid blue / cyan / magenta | armed in ANGLE / HORIZON / ACRO |
+| yellow flash | armed, battery below 3.4 V/cell |
+| fast red | armed, battery below 3.3 V/cell: land now |
+| red/blue alternating | failsafe |
+
+The OLED updates only while disarmed: one refresh blocks the loop for ~25 ms.
+
+### Before the first flight
+
+1. FC_Calibration: 2 (accel), 3 (level, on a level surface, quad assembled), 11 (receiver, with CH5 swept),
+   13 (ESCs). Without them the FC refuses to arm.
+2. **Props off.** Power up still, wait for solid green, arm in ANGLE. All four motors must spin steadily at
+   idle. If one stutters, raise `MOTOR_IDLE` a little.
+3. **Props off, direction test.** This catches a wrong mixer or spin direction before it flips the quad.
+   Raise the throttle to ~20 % and hold the quad firmly:
+   - Tip the **right side down**: M3 and M4 (right) must speed up.
+   - Tip the **nose down**: M1 and M4 (front) must speed up.
+   - Turn the **nose right** by hand: M2 and M4 (the CW motors) must speed up.
+
+   The Serial telemetry shows the four pulses (`M ...`). If any of these is backwards, **stop** and say so.
+4. Props on (CCW on M1/M3, CW on M2/M4), outdoors with space, in ANGLE. Lift to about 1 m, keep your
+   finger on the ARM switch.
+
+### Tuning
+
+Gains are at the top of `FC_Flight.ino` (`PID_ROLL`, `PID_PITCH`, `PID_YAW`). Their output is a fraction
+of the motor range per °/s. Change one thing at a time, by 20-30 %:
+
+| What you see | Change |
+|---|---|
+| fast wobble or buzz (several per second) | lower roll/pitch `kp` (and `kd`) |
+| slow, lazy wobble; slow to level; drifts after a gust | raise roll/pitch `kp` until it just starts to buzz, then back off 30 % |
+| bounces back past level after a stick move | raise `kd` a little (watch motor temperature) |
+| motors hot or rough-sounding | lower `kd`, or lower `DTERM_LPF_HZ` |
+| slowly leans one way, or a stick move doesn't hold | raise `ki` |
+| yaw creeps when the stick is centred | raise yaw `kp`/`ki` |
+| ANGLE levels too softly / wobbles only in ANGLE | raise / lower `ANGLE_LEVEL_GAIN` |
+| drifts sideways with the sticks centred | redo FC_Calibration 3, or use the transmitter trims |
+
+Note: the stick deadband is 4 % (`RC_STICK_DEADBAND`), so very small trim offsets are eaten by it.
+
+### Simulation
+
+The unmodified sketch was run against a rigid-body model of an F330 that I assumed, not measured:
+1.0 kg, 0.0095 kg·m² roll/pitch inertia, 7.8 N per motor, 45 ms motor lag, a CG offset, gyro bias and
+motor vibration. The receiver, IMU and PWM were all simulated. Results:
+- **Hover, ANGLE:** worst tilt 0.6° over 4 s; the I-terms trimmed out the CG offset.
+- **15° roll command:** 90 % in 364 ms, 10 % overshoot. **30°:** 341 ms, 4 % overshoot.
+- **Yaw** stick right turned the nose right. **ACRO** tracked 42.8 °/s against 43.6 commanded and held
+  its angle with the sticks centred. **HORIZON** levelled itself with the sticks centred.
+- **Failsafe:** held level, motors off 1.13 s after the transmitter went off, and no re-arm while the
+  switch stayed ON.
+- **Crash:** motors off 0.55 s after a 3 N·m hit. **Auto-disarm** after 9.9 s. **Serial key** and **LiPo
+  removal** disarmed at once.
+
+The simulation found three bugs, all fixed before this was committed:
+- After a tumble, the attitude estimate stayed ~20° off for seconds, and arming was still allowed.
+  Arming now checks the estimate against the accelerometer, and the estimate re-levels fast while the
+  quad is disarmed and still.
+- A continuous spin never stayed past 80° long enough to count as a crash. Sustained rotation over
+  400 °/s now counts too.
+- The accel weight in flight (Madgwick beta) was too high. During sideways acceleration the
+  accelerometer pulled the estimate toward level, giving 29 % overshoot. Lowered from 0.05 to 0.02.
+
+What remains is physics, not code: while the quad is still accelerating sideways, the accelerometer can't
+tell tilt from acceleration. ANGLE mode can then sit 1-2° off for about a second after a big stick move.
+
+### Not done yet
+
+- Altitude hold (baro + accel, `FC_AltEstimator.h` is ready), heading hold (mag), and a land mode for failsafe.
+- Throttle/PID attenuation, battery-sag compensation, blackbox logging.
+- It has not been compiled with the real Teensy toolchain here, only against stub headers. Compile it
+  and send me any errors.
 
