@@ -339,8 +339,8 @@ front props sweep outward, away from the nose. It's recorded in code as `MOTOR_S
 ## Flight controller (FC_Flight)
 
 `FC_Flight/FC_Flight.ino` flies the quad. It uses the same EEPROM calibration and libraries as the
-other two sketches. The magnetometer and barometer are not used yet: none of these modes needs heading or
-altitude.
+other two sketches. The magnetometer is used for HEADING mode; the barometer is not used yet (no altitude
+hold).
 
 **The PID gains are starting values, not a tune for your quad.** They were checked in a closed-loop
 simulation (below) with an assumed airframe. Expect to adjust them on the real one.
@@ -362,16 +362,19 @@ available, it scales them down together, and the I-term stops growing.
 | CH5 | Mode | Sticks do | Self-levels |
 |---|---|---|---|
 | low (~1000 µs) | **ANGLE** | set the tilt, full stick = 30° | yes |
-| mid (~1500 µs) | **HORIZON** | tilt near centre, rotation rate near full stick (can flip!) | near centre stick |
+| mid (~1500 µs) | **HEADING** | like ANGLE, plus the nose holds its heading while the yaw stick is centred | yes |
 | high (~2000 µs) | **ACRO** | set rotation rate, full stick = 200 °/s (expo 0.3) | no |
 
-Yaw is a rate in every mode: full stick = 150 °/s. Throttle is direct; there is no altitude hold.
+Yaw stick: full stick = 150 °/s in every mode. In ANGLE and ACRO a centred yaw stick means "stop
+rotating", so a push (gust, uneven motor torque) leaves the nose wherever it was pushed. In HEADING a
+centred yaw stick means "keep this heading", so the quad turns back. Throttle is direct; there is no
+altitude hold.
 CH5 positions come from the min/max that menu 11 recorded for CH5. If you moved a switch onto CH5 after
 calibrating the receiver, **rerun FC_Calibration menu 11**, then check CH5 in menu 12.
 
 ### Arming and disarming
 
-Arm with all of these: LiPo in for 4 s, throttle fully down, CH5 in ANGLE, quad level (< 25°) and still,
+Arm with all of these: LiPo in for 4 s, throttle fully down, CH5 in ANGLE or HEADING (not ACRO), quad level (< 25°) and still,
 and the attitude estimate agreeing with the accelerometer. Then flip the ARM switch **OFF → ON**.
 
 - A switch that was already ON never arms. A refused attempt prints why, and also shows it on the OLED.
@@ -388,8 +391,8 @@ It disarms (motors to 1000 µs at once) on any of these:
 - Any key in the Serial Monitor.
 - **Receiver failsafe.** With the throttle down it disarms at once. Otherwise it holds level at the last
   throttle for 1 s, then cuts the motors and falls. There is no land mode yet.
-- **Crash.** Tilted past 80°, or rolling/pitching faster than 400 °/s, for 0.5 s in ANGLE (1.5 s in
-  HORIZON with the sticks centred). ACRO is never treated as a crash.
+- **Crash.** Tilted past 80°, or rolling/pitching faster than 400 °/s, for 0.5 s in ANGLE or HEADING.
+  ACRO is never treated as a crash.
 - Throttle not raised within 10 s of arming.
 - The IMU stops, the LiPo is disconnected, or the loop stalls for 100 ms (watchdog).
 
@@ -401,12 +404,42 @@ It disarms (motors to 1000 µs at once) on any of these:
 | slow green blink | USB only, no LiPo |
 | slow red blink | disarmed, something blocks arming (Serial and OLED say what) |
 | solid green | ready to arm |
-| solid blue / cyan / magenta | armed in ANGLE / HORIZON / ACRO |
+| solid blue / cyan / magenta | armed in ANGLE / HEADING / ACRO |
 | yellow flash | armed, battery below 3.4 V/cell |
 | fast red | armed, battery below 3.3 V/cell: land now |
 | red/blue alternating | failsafe |
 
 The OLED updates only while disarmed: one refresh blocks the loop for ~25 ms.
+
+### Heading hold (HEADING mode)
+
+- **Yaw stick centred:** it locks the current heading. Anything that turns the nose (a gust, uneven
+  motor torque) is steered back at 3 °/s per degree of error, at most 90 °/s.
+- **Yaw stick moved:** it turns at the stick's rate, as in ANGLE. On release it waits for the turn to
+  stop (below 10 °/s, at most 0.5 s), then locks where it stopped. It doesn't spring back to where the
+  stick was released.
+- Throttle down, or switching modes, unlocks it; it re-locks on the current heading.
+
+**Where the heading comes from:**
+- The **gyro** gives it instantly and smoothly, but drifts slowly, mostly while the gyro warms up.
+- The **compass** (SEN0694, needs FC_Calibration 4) corrects that drift. Disarmed it does so within
+  about a second. Armed, it corrects slowly (10 s time constant, at most 3 °/s) and also learns the gyro's
+  drift rate. In simulation, a 0.5 °/s gyro drift moved the held heading 2° in 20 s, against 10° with
+  the gyro alone.
+- The compass is ignored while its field strength is more than 15 % off the calibrated value, while the
+  quad is tilted past 35°, or when the readings freeze. Without the magnetometer, or without its
+  calibration, heading hold still works, but on the gyro alone.
+
+**Motor current can bend the compass.** The SEN0694 sits close to the F330's power board, and current in
+those wires makes its own magnetic field. A distortion that doesn't change the field strength can't be
+detected. In simulation, a 6 µT distortion at hover made the nose slowly turn about 11° after take-off
+and then hold there.
+
+To check yours, hover in HEADING for 30 s with the yaw stick centred and watch the telemetry (`Hdg`
+heading, `>` the locked target, `m` = compass in use):
+- If the nose slowly turns 5° or more after take-off and then stops, the compass is being bent.
+- Then either set `USE_MAG_WHILE_ARMED = false` (the compass only sets the heading on the ground; in the
+  air it's gyro only), or move the magnetometer away from the battery and power wires (a small mast).
 
 ### Before the first flight
 
@@ -469,7 +502,8 @@ motor vibration. The receiver, IMU and PWM were all simulated. Results:
 - **Hover, ANGLE:** worst tilt 0.6° over 4 s; the I-terms trimmed out the CG offset.
 - **15° roll command:** 90 % in 364 ms, 10 % overshoot. **30°:** 341 ms, 4 % overshoot.
 - **Yaw** stick right turned the nose right. **ACRO** tracked 42.8 °/s against 43.6 commanded and held
-  its angle with the sticks centred. **HORIZON** levelled itself with the sticks centred.
+  its angle with the sticks centred. **HEADING**, pushed by a 0.06 N·m yaw torque for 3 s: worst 8.6° off,
+  then back (ANGLE under the same push: 26°). After a yaw-stick turn it held the new heading within 0.1°.
 - **Failsafe:** held level, motors off 1.13 s after the transmitter went off, and no re-arm while the
   switch stayed ON.
 - **Crash:** motors off 0.55 s after a 3 N·m hit. **Auto-disarm** after 9.9 s. **Serial key** and **LiPo
@@ -489,7 +523,7 @@ tell tilt from acceleration. ANGLE mode can then sit 1-2° off for about a secon
 
 ### Not done yet
 
-- Altitude hold (baro + accel, `FC_AltEstimator.h` is ready), heading hold (mag), and a land mode for failsafe.
+- Altitude hold (baro + accel, `FC_AltEstimator.h` is ready) and a land mode for failsafe.
 - Throttle/PID attenuation, battery-sag compensation, blackbox logging.
 - It has not been compiled with the real Teensy toolchain here, only against stub headers. Compile it
   and send me any errors.

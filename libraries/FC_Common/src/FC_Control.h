@@ -207,6 +207,78 @@ inline MixerOutput mixQuadX(float throttle, float roll, float pitch, float yaw, 
 }
 
 // =====================================================================
+// HEADING
+// Angles in degrees, counter-clockwise positive seen from above (same as
+// Madgwick yaw), 0 = magnetic north.
+// =====================================================================
+inline float wrap180(float a) {
+  while (a > 180.0f) a -= 360.0f;
+  while (a < -180.0f) a += 360.0f;
+  return a;
+}
+
+// Compass heading from a calibrated magnetometer reading in FC axes
+// (X forward, Y left, Z up), levelled with the current roll and pitch.
+inline float tiltCompensatedHeading(const float m[3], float rollDeg, float pitchDeg) {
+  const float d = FC_PI / 180.0f;
+  const float cr = cosf(rollDeg * d), sr = sinf(rollDeg * d);
+  const float cp = cosf(pitchDeg * d), sp = sinf(pitchDeg * d);
+  // m_level = Ry(pitch) * Rx(roll) * m
+  const float y1 = m[1] * cr - m[2] * sr;
+  const float z1 = m[1] * sr + m[2] * cr;
+  const float xl = m[0] * cp + z1 * sp;
+  const float yl = y1;
+  // North seen at angle -heading in the levelled body frame.
+  return atan2f(-yl, xl) * (180.0f / FC_PI);
+}
+
+// Heading = gyro-integrated yaw (instant, but drifts slowly with gyro bias)
+// + an offset that is pulled slowly towards the compass (absolute, but noisy
+// and bent by motor currents). Without compass updates it is gyro-only.
+// The correction is a PI loop: it also learns the gyro's drift rate (e.g. as
+// the gyro warms up), so a steady drift leaves no lasting heading error.
+class HeadingEstimator {
+ public:
+  void reset() {
+    offset_ = 0.0f;
+    drift_ = 0.0f;
+    haveMag_ = false;
+  }
+  // Every sample, with the attitude filter's yaw.
+  float update(float gyroYawDeg) {
+    heading_ = wrap180(gyroYawDeg + offset_);
+    return heading_;
+  }
+  // With each trustworthy compass heading. tauS: correction time constant;
+  // maxRateDps caps how fast the correction may turn the heading. allowSnap:
+  // the first reading may set the heading at once (only safe on the ground).
+  void addMag(float magHeadingDeg, float gyroYawDeg, float dt, float tauS, float maxRateDps, bool allowSnap) {
+    const float target = wrap180(magHeadingDeg - gyroYawDeg);
+    if (!haveMag_ && allowSnap) {
+      offset_ = target;
+      haveMag_ = true;
+      return;
+    }
+    if (tauS <= 0.0f) tauS = 0.01f;
+    const float err = wrap180(target - offset_);
+    // Critically damped PI with time constant tauS.
+    drift_ = clampf(drift_ + err / (tauS * tauS) * dt, -MAX_DRIFT_DPS, MAX_DRIFT_DPS);
+    const float step = clampf((2.0f / tauS) * err * dt + drift_ * dt, -maxRateDps * dt, maxRateDps * dt);
+    offset_ = wrap180(offset_ + step);
+  }
+  float driftDps() const { return drift_; }
+  float heading() const { return heading_; }
+  bool hasMag() const { return haveMag_; }
+
+ private:
+  static constexpr float MAX_DRIFT_DPS = 1.0f;  // a gyro drifting faster than this is broken
+  float offset_ = 0.0f;
+  float drift_ = 0.0f;  // learned gyro yaw drift, deg/s
+  float heading_ = 0.0f;
+  bool haveMag_ = false;
+};
+
+// =====================================================================
 // GYRO BIAS AT REST (non-blocking)
 // Feed raw gyro (deg/s) and raw accel (g) samples. Reports DONE with the
 // mean gyro as bias once `samplesNeeded` arrive with the board still, or

@@ -6,8 +6,8 @@
 //   M2 rear-left   CW   (pin 8)      M3 rear-right  CCW  (pin 14)
 // ESCs: SimonK, PWM 1000-2000 us @ 400 Hz. IMU: LSM6DSO on SPI (~1.7 kHz,
 // the control loop runs on every sample). Receiver: FlySky iBUS on pin 21.
-// The SEN0694 magnetometer and the DPS310 barometer are not used by these
-// modes (none of them needs heading or altitude).
+// Magnetometer: DFRobot SEN0694 on Wire, used for HEADING mode. The DPS310
+// barometer is not used (no altitude hold).
 //
 // Needs, from FC_Calibration: 2 accel, 3 level, 11 receiver (with an ARM
 // switch and a detectable failsafe), 13 ESC calibration. The gyro bias is
@@ -17,12 +17,17 @@
 // FLIGHT MODES, CH5 (3-position switch):
 //   low  (~1000 us)  ANGLE    self-level. Sticks set the tilt, max 30 deg.
 //                             Centre the sticks and it levels itself.
-//   mid  (~1500 us)  HORIZON  self-level near centre stick, pure rate at
-//                             full stick. A full deflection CAN flip it.
+//   mid  (~1500 us)  HEADING  ANGLE + heading hold: with the yaw stick centred
+//                             it keeps the nose where it is and turns back if
+//                             anything rotates it. Yaw stick turns it; on
+//                             release it locks where the turn stops.
 //   high (~2000 us)  ACRO     sticks set rotation rates, no self-level.
-// Yaw is rate-controlled in all three. Throttle is direct (no altitude hold).
+// In ANGLE and ACRO yaw is rate-controlled (stick centred = stop rotating,
+// slow drift possible). Throttle is direct (no altitude hold).
+// Heading = gyro (instant) slowly corrected by the compass (absolute), so it
+// works without the magnetometer too, only with slow drift.
 //
-// ARMING: LiPo connected for 4 s, throttle fully down, CH5 in ANGLE, quad
+// ARMING: LiPo connected for 4 s, throttle fully down, CH5 in ANGLE or HEADING, quad
 // level and still, then flip the ARM switch ON. The props spin at idle as
 // soon as it arms. If anything blocks arming, the reason is printed and
 // shown on the OLED; flip the ARM switch OFF and ON again to retry.
@@ -33,7 +38,7 @@
 //   - receiver failsafe: with the throttle down at once, otherwise after
 //     1 s of holding level at the last throttle (it then falls: no land mode)
 //   - crash: tilted past 80 deg or rolling/pitching faster than 400 deg/s,
-//     for 0.5 s in ANGLE (1.5 s in HORIZON with the sticks centred)
+//     for 0.5 s in ANGLE or HEADING (never in ACRO)
 //   - throttle never raised within 10 s of arming
 //   - IMU stops, LiPo disconnected, or the loop stalls (watchdog)
 //
@@ -54,9 +59,13 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
+#define IMU_COMM_I2C
+#include "DFRobot_Multi_DOF_IMU.h"
+
 #include <FC_Common.h>
 #include <FC_Madgwick.h>
 #include <FC_LSM6DSO.h>
+#include <FC_Sen0694Fast.h>
 #include <FC_RC.h>
 #include <FC_Motors.h>
 #include <FC_Control.h>
@@ -68,19 +77,35 @@ using namespace fc;
 // =====================================================================
 
 // ---- Flight modes (CH5) ----
-enum class FlightMode : uint8_t { ANGLE, HORIZON, ACRO };
+enum class FlightMode : uint8_t { ANGLE, HEADING, ACRO };
 constexpr uint8_t    MODE_CHANNEL = 4;  // CH5 (0-based index)
-constexpr FlightMode MODE_FOR_SWITCH[3] = {FlightMode::ANGLE, FlightMode::HORIZON, FlightMode::ACRO};
-constexpr bool       ARM_ONLY_IN_ANGLE = true;
+constexpr FlightMode MODE_FOR_SWITCH[3] = {FlightMode::ANGLE, FlightMode::HEADING, FlightMode::ACRO};
+constexpr bool       ARM_ONLY_SELF_LEVEL = true;  // arm only in ANGLE or HEADING, never ACRO
 
 // ---- Stick response ----
-constexpr float ANGLE_MAX_DEG      = 30.0f;   // full-stick tilt in ANGLE (and HORIZON near centre)
+constexpr float ANGLE_MAX_DEG      = 30.0f;   // full-stick tilt in ANGLE and HEADING
 constexpr float ANGLE_LEVEL_GAIN   = 4.0f;    // deg/s of rotation asked per deg of tilt error
 constexpr float ANGLE_MAX_RATE_DPS = 150.0f;  // self-levelling never asks for more than this
 constexpr float ACRO_MAX_RATE_DPS  = 200.0f;  // roll/pitch at full stick in ACRO
 constexpr float ACRO_EXPO          = 0.3f;    // 0 = linear, 1 = very soft centre
 constexpr float YAW_MAX_RATE_DPS   = 150.0f;
 constexpr float YAW_EXPO           = 0.2f;
+
+// ---- Heading hold (HEADING mode) ----
+constexpr float    HEADING_GAIN          = 3.0f;    // deg/s of yaw asked per deg of heading error
+constexpr float    HEADING_MAX_RATE_DPS  = 90.0f;   // correction never yaws faster than this
+constexpr float    HEADING_LOCK_RATE_DPS = 10.0f;   // after a yaw input: lock once it turns slower than this
+constexpr uint32_t HEADING_LOCK_MAX_MS   = 500;     // ... or after this long anyway
+
+// ---- Magnetometer (heading source) ----
+constexpr bool     USE_MAG               = true;    // false: heading from the gyro only (drifts slowly)
+constexpr bool     USE_MAG_WHILE_ARMED   = true;    // false: compass sets heading on the ground only
+constexpr float    MAG_TAU_GROUND_S      = 0.5f;    // disarmed: follow the compass quickly
+constexpr float    MAG_TAU_FLIGHT_S      = 10.0f;   // armed: only remove slow gyro drift
+constexpr float    MAG_MAX_CORR_DPS      = 3.0f;    // armed: compass may turn the heading at most this fast
+constexpr float    MAG_FIELD_TOL         = 0.15f;   // reject readings whose |m| is >15 % off the calibrated field
+constexpr float    MAG_MAX_TILT_DEG      = 35.0f;   // tilt compensation is poor beyond this
+constexpr uint32_t MAG_FROZEN_COUNT      = 20;      // identical readings in a row = magnetometer stuck
 
 // ---- Rate PID (output = fraction of the full motor range) ----
 //                              kp        ki       kd         I limit  out limit
@@ -121,8 +146,7 @@ constexpr uint32_t ESC_ARM_TIME_MS   = 4000;     // LiPo in this long before arm
 constexpr uint32_t FAILSAFE_HOLD_MS  = 1000;     // level at the last throttle this long, then motors off
 constexpr float    CRASH_ANGLE_DEG   = 80.0f;
 constexpr float    CRASH_RATE_DPS    = 400.0f;   // roll/pitch rate ANGLE never asks for (max 150)
-constexpr uint32_t CRASH_TIME_MS     = 500;      // ANGLE
-constexpr uint32_t CRASH_TIME_HORIZON_MS = 1500; // HORIZON, sticks centred (levelling from inverted takes ~1 s)
+constexpr uint32_t CRASH_TIME_MS     = 500;      // ANGLE / HEADING
 constexpr uint32_t AUTO_DISARM_MS    = 10000;    // armed but throttle never raised
 constexpr uint32_t IMU_LOST_MS       = 20;
 constexpr float    MIN_IMU_RATE_HZ   = 1000.0f;
@@ -148,6 +172,8 @@ constexpr float    NOMINAL_IMU_HZ      = 1666.0f;
 // =====================================================================
 Lsm6dso lsm;
 IbusReceiver rc;
+DFRobot_Multi_DOF_IMU_I2C magModule(DFRobot_Multi_DOF_IMU::eSensorModel9DOF, &Wire, IMU_I2C_ADDRESS);
+Sen0694Fast fastMag(Wire, IMU_I2C_ADDRESS);  // SEN0694: magnetometer only
 PwmMotors escs;
 IntervalTimer escWatchdogTimer;
 Adafruit_SSD1306 display(128, 64, &Wire2, -1, 400000UL, 400000UL);
@@ -164,6 +190,7 @@ bool             rcCalOk = false;
 RcCommands       rcCmd;
 
 Madgwick           ahrs;
+HeadingEstimator   headingEst;
 RatePid            pid[3];       // roll, pitch, yaw
 BiquadLpf          gyroLpf[3];
 Pt1Lpf             accLpf[3];
@@ -184,6 +211,7 @@ struct ImuState {
   float gyroNorm = 0;          // low-passed |gyro|, deg/s
   float roll = 0, pitch = 0;
   bool accUsed = false;
+  float heading = 0;           // deg, CCW positive, 0 = magnetic north (gyro + compass)
   float tempC = 0;
   uint32_t lastSampleUs = 0, lastSampleMs = 0;
   uint32_t ahrsStartMs = 0;
@@ -206,6 +234,9 @@ struct FlightState {
   uint32_t tiltedSinceMs = 0;
   bool mixSaturated = false;
   bool airborne = false;                      // I-terms integrate only once lifted off
+  bool headingLocked = false;                 // HEADING mode: holding headingTarget
+  float headingTarget = 0;
+  uint32_t yawStickMs = 0;                    // last time the yaw stick was off centre
   bool lifting = false;
   uint32_t liftSinceMs = 0;
   float stick[4] = {0, 0, 0, 0};              // roll, pitch, yaw, throttle actually used
@@ -215,6 +246,18 @@ struct FlightState {
   char event[40] = "";
   uint32_t eventMs = 0;
 } fl;
+
+struct MagState {
+  bool available = false;      // SEN0694 answered at boot
+  bool calibrated = false;     // FC_Calibration menu 4 done
+  float raw[3] = {0, 0, 0};    // uT, SEN0694 axes
+  float heading = 0;           // tilt-compensated compass heading, deg
+  bool used = false;           // last reading passed the checks and corrected the heading
+  const char* rejectWhy = "";
+  uint32_t lastMs = 0, lastUsedMs = 0, sameCount = 0, errors = 0;
+  uint32_t samplesWindow = 0;
+  float rateHz = 0;
+} mag;
 
 struct BatteryState {
   float volts = 0;
@@ -236,10 +279,18 @@ uint32_t lastLoopUs = 0, loopUsMaxWindow = 0, loopUsMax = 0, ctrlUsMaxWindow = 0
 // =====================================================================
 bool serialCanWrite(int bytes) { return Serial && Serial.availableForWrite() >= bytes; }
 
+// Heading as a compass bearing (0-360, clockwise, like a phone) for display.
+float bearing(float headingCcwDeg) {
+  float b = -headingCcwDeg;
+  while (b < 0.0f) b += 360.0f;
+  while (b >= 360.0f) b -= 360.0f;
+  return b;
+}
+
 const char* modeName(FlightMode m) {
   switch (m) {
     case FlightMode::ANGLE:   return "ANGLE";
-    case FlightMode::HORIZON: return "HORIZON";
+    case FlightMode::HEADING: return "HEADING";
     case FlightMode::ACRO:    return "ACRO";
   }
   return "?";
@@ -289,6 +340,7 @@ void initFilters(float sampleHz) {
 
 void resetAhrs() {
   ahrs.reset();
+  headingEst.reset();
   ahrs.setBeta(AHRS_BETA_STARTUP);
   imu.ahrsStartMs = millis();
 }
@@ -333,6 +385,87 @@ void runGyroCal(const float a[3], const float g[3], uint32_t tUs) {
   }
 }
 
+// ---- Magnetometer (SEN0694 on Wire) ----
+// The module needs its config writes spaced out; retry each.
+void configureMagModule() {
+  for (int i = 0; i < 3 && !magModule.setSensorMode(IMU_HIGH_PERFORMANCE ? DFRobot_Multi_DOF_IMU::eHighPerformanceMode
+                                                                      : DFRobot_Multi_DOF_IMU::eNormalMode); i++) delay(100);
+  delay(100);
+  for (int i = 0; i < 3 && !magModule.setAccelRange(DFRobot_Multi_DOF_IMU::eAccelRange8G); i++) delay(50);
+  for (int i = 0; i < 3 && !magModule.setGyroRange(DFRobot_Multi_DOF_IMU::eGyroRange2000DPS); i++) delay(50);
+}
+
+bool initMag() {
+  Wire.begin();
+  Wire.setClock(400000);
+  delay(100);
+  bool ok = false;
+  for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+    ok = magModule.begin();
+    if (!ok) delay(200);
+  }
+  if (!ok) return false;
+  delay(50);
+  configureMagModule();
+  fastMag.setRanges(8.0f, 2000.0f);
+  fastMag.setWaitUs(MAG_READ_WAIT_US);
+  fastMag.setMagOnly(true);  // only a request at the mag registers refreshes the mag
+  Wire.setClock(1000000);    // shorter I2C reads = less time out of the control loop
+  delay(20);
+  float a[3], g[3], m[3];
+  bool fastOk = true;
+  for (int i = 0; i < 10 && fastOk; i++) fastOk = fastMag.read(a, g, m);
+  if (!fastOk) Wire.setClock(400000);
+  return true;
+}
+
+// A new compass reading: check it, then let it correct the heading.
+void onMagSample(const float m[3], uint32_t nowMs) {
+  const bool same = (m[0] == mag.raw[0] && m[1] == mag.raw[1] && m[2] == mag.raw[2]);
+  mag.sameCount = same ? mag.sameCount + 1 : 0;
+  memcpy(mag.raw, m, sizeof(mag.raw));
+  const float dt = mag.lastMs ? (nowMs - mag.lastMs) * 1e-3f : 0.0f;
+  mag.lastMs = nowMs;
+  mag.samplesWindow++;
+
+  float v[3] = {m[0], m[1], m[2]};
+  corr.mag(v);  // calibrated, in FC axes
+  mag.heading = tiltCompensatedHeading(v, imu.roll, imu.pitch);
+
+  mag.used = false;
+  if (!USE_MAG) { mag.rejectWhy = "off (USE_MAG)"; return; }
+  if (!mag.calibrated) { mag.rejectWhy = "not calibrated"; return; }
+  if (!imu.gyroCalDone) { mag.rejectWhy = "gyro cal"; return; }
+  if (fl.armed && !USE_MAG_WHILE_ARMED) { mag.rejectWhy = "off while armed"; return; }
+  if (mag.sameCount >= MAG_FROZEN_COUNT) { mag.rejectWhy = "frozen"; return; }
+  const float field = corr.data().magFieldStrength;
+  const float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (field <= 0.0f || fabsf(n - field) > MAG_FIELD_TOL * field) { mag.rejectWhy = "field disturbed"; return; }
+  if (fabsf(imu.roll) > MAG_MAX_TILT_DEG || fabsf(imu.pitch) > MAG_MAX_TILT_DEG) { mag.rejectWhy = "too tilted"; return; }
+  if (dt <= 0.0f || dt > 0.5f) return;  // first reading, or after a gap: just record the time
+  const bool armed = fl.armed;
+  headingEst.addMag(mag.heading, ahrs.yawDeg(), dt, armed ? MAG_TAU_FLIGHT_S : MAG_TAU_GROUND_S,
+                    armed ? MAG_MAX_CORR_DPS : 1000.0f, !armed);
+  mag.used = true;
+  mag.rejectWhy = "";
+  mag.lastUsedMs = nowMs;
+}
+
+// Non-blocking: starts a read, collects it MAG_READ_WAIT_US later (~95 Hz).
+// Each step is one short I2C transaction (~0.1-0.3 ms).
+void serviceMag() {
+  if (!mag.available) return;
+  if (!fastMag.pending()) {
+    if (!fastMag.start()) mag.errors++;
+    return;
+  }
+  if (!fastMag.ready()) return;
+  float a[3], g[3], m[3];
+  if (fastMag.finish(a, g, m)) onMagSample(m, millis());
+  else mag.errors++;
+  fastMag.start();
+}
+
 // Called on every LSM6DSO sample (~1.7 kHz).
 void onImuSample(float a[3], float g[3], uint32_t tUs) {
   const uint32_t c0 = micros();
@@ -372,6 +505,7 @@ void onImuSample(float a[3], float g[3], uint32_t tUs) {
   else ahrs.updateIMU(g[0], g[1], g[2], 0.0f, 0.0f, 0.0f, ahrsDt);
   imu.roll = ahrs.rollDeg();
   imu.pitch = ahrs.pitchDeg();
+  imu.heading = headingEst.update(ahrs.yawDeg());
 
   flightControl(clampf(dtRaw, 0.5f * nominalDt, 2.0f * nominalDt));
 
@@ -405,6 +539,32 @@ void updateModeSwitch() {
 // =====================================================================
 // FLIGHT CONTROL (every IMU sample)
 // =====================================================================
+// Yaw rate setpoint (deg/s, + = nose LEFT). In HEADING mode a centred yaw
+// stick holds a heading; elsewhere the stick sets the rate.
+float yawSetpoint(FlightMode mode, float yawStick, float throttleStick, uint32_t now) {
+  const float stickRate = -stickToRate(yawStick, YAW_MAX_RATE_DPS, YAW_EXPO);  // stick right = nose right
+  if (mode != FlightMode::HEADING || throttleStick < THROTTLE_LOW) {
+    fl.headingLocked = false;  // re-lock on the current heading when HEADING resumes
+    return stickRate;
+  }
+  if (yawStick != 0.0f) {  // the stick has a deadband: exactly 0 = centred
+    fl.headingLocked = false;
+    fl.yawStickMs = now;
+    return stickRate;
+  }
+  if (!fl.headingLocked) {
+    // Let the turn stop first, then hold the heading where it stopped
+    // (locking at the moment of release would pull the nose back).
+    if (fabsf(imu.gyroF[2]) < HEADING_LOCK_RATE_DPS || now - fl.yawStickMs >= HEADING_LOCK_MAX_MS) {
+      fl.headingTarget = imu.heading;
+      fl.headingLocked = true;
+    } else {
+      return 0.0f;
+    }
+  }
+  return clampf(HEADING_GAIN * wrap180(fl.headingTarget - imu.heading), -HEADING_MAX_RATE_DPS, HEADING_MAX_RATE_DPS);
+}
+
 // Lift-off: the accelerometer reads 1 g while the ground holds the quad, and
 // more once thrust exceeds the weight and it starts to climb.
 void updateAirborne(float throttleStick, uint32_t now) {
@@ -478,12 +638,10 @@ void flightControl(float dt) {
   fl.stick[3] = tS;
 
   // ---- Crash / flipped ----
-  // Only while it should be self-levelling: ANGLE never tilts past 30 deg, and
-  // HORIZON with centred sticks levels itself. ACRO and HORIZON at full stick
-  // may legitimately be upside down (flips).
-  const float stickMax = fmaxf(fabsf(rS), fabsf(pS));
-  const bool shouldBeLevel = mode == FlightMode::ANGLE || (mode == FlightMode::HORIZON && stickMax < 0.2f);
-  const uint32_t crashMs = (mode == FlightMode::ANGLE) ? CRASH_TIME_MS : CRASH_TIME_HORIZON_MS;
+  // Only while it should be self-levelling: ANGLE and HEADING never tilt past
+  // 30 deg. ACRO may legitimately be upside down (flips).
+  const bool shouldBeLevel = mode != FlightMode::ACRO;
+  const uint32_t crashMs = CRASH_TIME_MS;
   // Tilted past 80 deg, or tumbling (a continuous spin never stays past 80 deg
   // for long, but it never stops rotating fast either).
   const bool overTilted = fabsf(imu.roll) > CRASH_ANGLE_DEG || fabsf(imu.pitch) > CRASH_ANGLE_DEG;
@@ -509,7 +667,7 @@ void flightControl(float dt) {
   }
 
   // ---- Setpoints (deg/s, FC axes: +roll right, +nose down, +nose LEFT) ----
-  const float yawRate = -stickToRate(yS, YAW_MAX_RATE_DPS, YAW_EXPO);  // yaw stick right = nose right
+  const float yawRate = yawSetpoint(mode, yS, tS, now);
   const float acroRoll = stickToRate(rS, ACRO_MAX_RATE_DPS, ACRO_EXPO);
   const float acroPitch = stickToRate(pS, ACRO_MAX_RATE_DPS, ACRO_EXPO);
   float rollRate, pitchRate;
@@ -522,15 +680,8 @@ void flightControl(float dt) {
         clampf(ANGLE_LEVEL_GAIN * (rS * ANGLE_MAX_DEG - imu.roll), -ANGLE_MAX_RATE_DPS, ANGLE_MAX_RATE_DPS);
     const float levelPitch =
         clampf(ANGLE_LEVEL_GAIN * (pS * ANGLE_MAX_DEG - imu.pitch), -ANGLE_MAX_RATE_DPS, ANGLE_MAX_RATE_DPS);
-    if (mode == FlightMode::ANGLE) {
-      rollRate = levelRoll;
-      pitchRate = levelPitch;
-    } else {
-      // HORIZON: all self-level at centre stick, all rate at full stick.
-      const float h = stickMax;
-      rollRate = (1.0f - h) * levelRoll + h * acroRoll;
-      pitchRate = (1.0f - h) * levelPitch + h * acroPitch;
-    }
+    rollRate = levelRoll;  // ANGLE and HEADING
+    pitchRate = levelPitch;
   }
   fl.rateSp[0] = rollRate;
   fl.rateSp[1] = pitchRate;
@@ -591,7 +742,7 @@ const char* armBlocker(uint32_t now) {
   if (batt.volts < ARM_MIN_BATTERY_V) return "Battery low";
   if (now - batt.presentSinceMs < ESC_ARM_TIME_MS) return "ESCs starting";
   if (rcCmd.throttle >= THROTTLE_LOW) return "Throttle not down";
-  if (ARM_ONLY_IN_ANGLE && fl.mode != FlightMode::ANGLE) return "CH5 not in ANGLE";
+  if (ARM_ONLY_SELF_LEVEL && fl.mode == FlightMode::ACRO) return "CH5 in ACRO";
   if (fabsf(imu.roll) > ARM_MAX_TILT_DEG || fabsf(imu.pitch) > ARM_MAX_TILT_DEG) return "Not level";
   if (imu.gyroNorm > ARM_MAX_GYRO_DPS) return "Quad is moving";
   if (attitudeErrorDeg() > ARM_MAX_ATT_ERR_DEG) return "Attitude not settled";
@@ -602,6 +753,7 @@ void arm(uint32_t now) {
   resetControl();
   fl.airborne = false;
   fl.lifting = false;
+  fl.headingLocked = false;
   fl.armed = true;
   fl.armedAtMs = now;
   fl.throttleLeftLow = false;
@@ -732,6 +884,13 @@ void printStatus(uint32_t now) {
   } else {
     Serial.println(F("IMU: NOT DETECTED"));
   }
+  if (!mag.available) {
+    Serial.printf("Heading %.0f deg (gyro only: magnetometer NOT detected, slow drift)\n", bearing(imu.heading));
+  } else {
+    Serial.printf("Heading %.0f deg, compass %.0f deg (%.0f Hz) %s%s%s\n", bearing(imu.heading), bearing(mag.heading),
+                  mag.rateHz, mag.used ? "used" : "NOT used: ", mag.used ? "" : mag.rejectWhy,
+                  mag.calibrated ? "" : " (run FC_Calibration 4)");
+  }
   if (rcCmd.signal) {
     Serial.printf("RC %s | R %+.2f P %+.2f Y %+.2f T %3.0f%% | ARM %s | CH5 %u us\n",
                   rcCmd.failsafe ? "FAILSAFE" : "OK", rcCmd.roll, rcCmd.pitch, rcCmd.yaw, rcCmd.throttle * 100.0f,
@@ -744,10 +903,13 @@ void printStatus(uint32_t now) {
 }
 
 void printTelemetry() {
-  if (!serialCanWrite(200)) return;
-  Serial.printf("%s%s%s T%3.0f%% | R %+5.1f/%+5.1f P %+5.1f/%+5.1f Y %+6.1f/%+6.1f dps | M %4u %4u %4u %4u%s | %.2fV\n",
+  if (!serialCanWrite(230)) return;
+  char hold[16] = "";
+  if (fl.activeMode == FlightMode::HEADING && fl.headingLocked) snprintf(hold, sizeof(hold), ">%.0f", bearing(fl.headingTarget));
+  Serial.printf("%s%s%s T%3.0f%% | R %+5.1f/%+5.1f P %+5.1f/%+5.1f Y %+6.1f/%+6.1f dps | Hdg %3.0f%s%s | M %4u %4u %4u %4u%s | %.2fV\n",
                 modeName(fl.activeMode), fl.failsafe ? "(FS)" : "", fl.airborne ? "" : " GND", fl.stick[3] * 100.0f, imu.roll, fl.rateSp[0],
-                imu.pitch, fl.rateSp[1], imu.gyroF[2], fl.rateSp[2], (unsigned)escs.pulseUs(0),
+                imu.pitch, fl.rateSp[1], imu.gyroF[2], fl.rateSp[2], bearing(imu.heading), hold, mag.used ? " m" : "",
+                (unsigned)escs.pulseUs(0),
                 (unsigned)escs.pulseUs(1), (unsigned)escs.pulseUs(2), (unsigned)escs.pulseUs(3),
                 fl.mixSaturated ? " SAT" : "", batt.volts);
 }
@@ -770,7 +932,7 @@ void updateLed(uint32_t now) {
       setRGB(true, true, false);  // yellow flash: battery getting low
     } else if (fl.activeMode == FlightMode::ANGLE) {
       setRGB(false, false, true);  // blue
-    } else if (fl.activeMode == FlightMode::HORIZON) {
+    } else if (fl.activeMode == FlightMode::HEADING) {
       setRGB(false, true, true);  // cyan
     } else {
       setRGB(true, false, true);  // magenta: ACRO
@@ -806,7 +968,7 @@ void updateOled(uint32_t now) {
   display.print(line);
 
   display.setCursor(0, 20);
-  snprintf(line, sizeof(line), "R%+6.1f P%+6.1f", imu.roll, imu.pitch);
+  snprintf(line, sizeof(line), "R%+5.0f P%+5.0f H%3.0f%s", imu.roll, imu.pitch, bearing(imu.heading), mag.used ? "m" : "");
   display.print(line);
 
   display.setCursor(0, 30);
@@ -880,6 +1042,10 @@ void setup() {
     display.display();
   }
 
+  // Magnetometer (SEN0694 on Wire)
+  mag.available = initMag();
+  mag.calibrated = corr.has(CAL_MAG);
+
   // SPI: the DPS310 shares the bus and must stay deselected.
   pinMode(PIN_BARO_CS, OUTPUT);
   digitalWrite(PIN_BARO_CS, HIGH);
@@ -912,7 +1078,10 @@ void setup() {
   }
   Serial.println();
   if (const char* p = modeChannelProblem()) Serial.printf("  ! %s: fix the transmitter / rerun menu 11\n", p);
-  Serial.println(F("Modes on CH5: low = ANGLE, mid = HORIZON, high = ACRO"));
+  Serial.printf("MAG : SEN0694 %s, calibration %s%s\n", mag.available ? "OK" : "NOT DETECTED",
+                mag.calibrated ? "OK" : "MISSING (FC_Calibration 4)",
+                (mag.available && mag.calibrated && USE_MAG) ? "" : " -> heading from the gyro only (slow drift)");
+  Serial.println(F("Modes on CH5: low = ANGLE, mid = HEADING (angle + heading hold), high = ACRO"));
   Serial.printf("ESCs: %s\n", escs.running() ? "stop pulse on" : "no signal until the LiPo is connected");
   Serial.println(F("Keep the quad still: measuring gyro bias..."));
   printHelp();
@@ -949,6 +1118,7 @@ void loop() {
     float a[3], g[3];
     if (lsm.readIfReady(a, g, &imu.tempC)) {
       onImuSample(a, g, micros());
+      serviceMag();  // right after a sample: the I2C step never delays the next one
     } else if (fl.armed && millis() - imu.lastSampleMs > IMU_LOST_MS) {
       disarm("IMU stopped");
     }
@@ -992,6 +1162,8 @@ void loop() {
     imu.rateHz = imu.samplesWindow * 1000.0f / elapsed;
     imu.samplesWindow = 0;
     imu.missedPerSec = lsm.missed() - imu.missedAtWindow;
+    mag.rateHz = mag.samplesWindow * 1000.0f / elapsed;
+    mag.samplesWindow = 0;
     imu.missedAtWindow = lsm.missed();
     loopUsMax = loopUsMaxWindow;
     loopUsMaxWindow = 0;
