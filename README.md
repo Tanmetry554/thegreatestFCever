@@ -378,6 +378,10 @@ and the attitude estimate agreeing with the accelerometer. Then flip the ARM swi
 - **The props spin at idle (1080 µs) as soon as it arms.**
 - While the throttle is below 5 %, the motors stay at idle and nothing is corrected or integrated. That
   keeps a landed quad from fighting the ground.
+- The I-terms stay at zero until lift-off is detected: throttle stick above 25 % and the accelerometer
+  showing the quad climbing (> 1.06 g for 60 ms), or throttle stick above 70 %. Before that, a sloped
+  spot or a slightly off level calibration would wind them up while the ground holds the quad, and a
+  slow take-off would then throw it sideways. Telemetry shows `GND` until it counts as airborne.
 
 It disarms (motors to 1000 µs at once) on any of these:
 - ARM switch OFF.
@@ -419,6 +423,25 @@ The OLED updates only while disarmed: one refresh blocks the loop for ~25 ms.
    The Serial telemetry shows the four pulses (`M ...`). If any of these is backwards, **stop** and say so.
 4. Props on (CCW on M1/M3, CW on M2/M4), outdoors with space, in ANGLE. Lift to about 1 m, keep your
    finger on the ARM switch.
+
+### Won't take off: yaws and tilts
+
+Slow throttle no longer winds up the corrections on the ground (see above). A **steady yaw** while trying
+to lift, or a strong **tilt toward one corner**, is almost never a gain problem. It means one motor isn't
+producing the thrust or torque the mixer expects:
+1. **Props.** CCW props on M1/M3, CW props on M2/M4, each pushing air **down**, none upside down. A prop on
+   the wrong motor gives that corner almost no lift. The quad tips toward it, and the FC drives that motor
+   to full, which also unbalances yaw.
+2. **Motor directions** (props off, tape on the bells): M1 front-left CCW, M2 rear-left CW, M3 rear-right
+   CCW, M4 front-right CW, seen from above.
+3. **Motor order:** run the props-off direction test above. A swapped signal wire shows up there.
+4. **Yaw direction:** turning the nose right by hand must speed up **M2 and M4**. If M1/M3 speed up
+   instead, the spin directions are the reverse of `MOTOR_SPIN_CW`, and every yaw correction makes the
+   yaw worse. You can't stop that with the sticks.
+5. **Motor mounts:** all four motors vertical, arms not twisted. Tilted motors make a constant yaw torque.
+
+The armed Serial telemetry pins it down: a motor sitting near 2000 µs while the others are much lower is
+the corner that isn't lifting.
 
 ### Tuning
 

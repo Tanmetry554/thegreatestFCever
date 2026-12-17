@@ -113,12 +113,15 @@ class RatePid {
 
   // `saturated`: the mixer could not deliver last step's output. The I-term
   // is then only allowed to shrink (conditional-integration anti-windup).
-  float update(float setpoint, float measured, float dt, bool saturated) {
+  // `integrate` false holds the I-term at zero (e.g. still on the ground).
+  float update(float setpoint, float measured, float dt, bool saturated, bool integrate = true) {
     const float err = setpoint - measured;
     p_ = g_.kp * err;
 
     const bool growing = (err > 0.0f && i_ >= 0.0f) || (err < 0.0f && i_ <= 0.0f);
-    if (!(saturated && growing)) {
+    if (!integrate) {
+      i_ = 0.0f;
+    } else if (!(saturated && growing)) {
       i_ = clampf(i_ + g_.ki * err * dt, -g_.iLimit, g_.iLimit);
     }
 

@@ -102,6 +102,14 @@ constexpr float    ACCEL_TRUST_G     = 0.15f;   // accel corrects attitude only 
 constexpr float MOTOR_IDLE   = 0.08f;  // armed, throttle down: 1080 us. All 4 must spin reliably here.
 constexpr float MOTOR_MAX    = 1.00f;
 constexpr float THROTTLE_LOW = 0.05f;  // stick below this = "throttle down": idle, no corrections
+// Lift-off detection. The I-terms stay at zero until the quad is airborne: on
+// the ground it cannot rotate, so any tilt or rate error (a sloped spot, a
+// slightly off level calibration) would otherwise integrate the whole time the
+// throttle creeps up, and throw the quad sideways the moment it lifts.
+constexpr float    AIRBORNE_MIN_THROTTLE  = 0.25f;  // stick
+constexpr float    AIRBORNE_LIFT_G        = 1.06f;  // vertical specific force: thrust > weight, climbing
+constexpr uint32_t AIRBORNE_LIFT_MS       = 60;
+constexpr float    AIRBORNE_SURE_THROTTLE = 0.70f;  // stick: certainly flying (or trying hard to)
 
 // ---- Safety ----
 constexpr float    ARM_MAX_TILT_DEG  = 25.0f;
@@ -197,6 +205,9 @@ struct FlightState {
   bool tilted = false;
   uint32_t tiltedSinceMs = 0;
   bool mixSaturated = false;
+  bool airborne = false;                      // I-terms integrate only once lifted off
+  bool lifting = false;
+  uint32_t liftSinceMs = 0;
   float stick[4] = {0, 0, 0, 0};              // roll, pitch, yaw, throttle actually used
   float rateSp[3] = {0, 0, 0};
   float pidOut[3] = {0, 0, 0};
@@ -394,6 +405,30 @@ void updateModeSwitch() {
 // =====================================================================
 // FLIGHT CONTROL (every IMU sample)
 // =====================================================================
+// Lift-off: the accelerometer reads 1 g while the ground holds the quad, and
+// more once thrust exceeds the weight and it starts to climb.
+void updateAirborne(float throttleStick, uint32_t now) {
+  if (throttleStick >= AIRBORNE_SURE_THROTTLE) {
+    fl.airborne = true;
+  } else if (throttleStick >= AIRBORNE_MIN_THROTTLE) {
+    float up[3];
+    ahrs.upVector(up);
+    const float vertG = imu.acc[0] * up[0] + imu.acc[1] * up[1] + imu.acc[2] * up[2];
+    if (vertG >= AIRBORNE_LIFT_G) {
+      if (!fl.lifting) {
+        fl.lifting = true;
+        fl.liftSinceMs = now;
+      } else if (now - fl.liftSinceMs >= AIRBORNE_LIFT_MS) {
+        fl.airborne = true;
+      }
+    } else {
+      fl.lifting = false;
+    }
+  } else {
+    fl.lifting = false;
+  }
+  if (fl.airborne && serialCanWrite(40)) Serial.println(F("Airborne: I-terms active."));
+}
 void flightControl(float dt) {
   if (!fl.armed) {
     outputMotors();
@@ -506,9 +541,13 @@ void flightControl(float dt) {
     // Throttle down (on the ground, or cut in the air): idle, no corrections,
     // nothing integrates. Keeps a landed quad from fighting the ground.
     resetControl();
+    fl.airborne = false;  // landed or throttle cut: next take-off starts clean
+    fl.lifting = false;
     for (int i = 0; i < 4; i++) fl.motor[i] = MOTOR_IDLE;
   } else {
-    for (int i = 0; i < 3; i++) fl.pidOut[i] = pid[i].update(fl.rateSp[i], imu.gyroF[i], dt, fl.mixSaturated);
+    if (!fl.airborne) updateAirborne(tS, now);
+    for (int i = 0; i < 3; i++)
+      fl.pidOut[i] = pid[i].update(fl.rateSp[i], imu.gyroF[i], dt, fl.mixSaturated, fl.airborne);
     const float collective = MOTOR_IDLE + (tS - THROTTLE_LOW) / (1.0f - THROTTLE_LOW) * (MOTOR_MAX - MOTOR_IDLE);
     const MixerOutput m = mixQuadX(collective, fl.pidOut[0], fl.pidOut[1], fl.pidOut[2], MOTOR_IDLE, MOTOR_MAX);
     for (int i = 0; i < 4; i++) fl.motor[i] = m.motor[i];
@@ -561,6 +600,8 @@ const char* armBlocker(uint32_t now) {
 
 void arm(uint32_t now) {
   resetControl();
+  fl.airborne = false;
+  fl.lifting = false;
   fl.armed = true;
   fl.armedAtMs = now;
   fl.throttleLeftLow = false;
@@ -704,8 +745,8 @@ void printStatus(uint32_t now) {
 
 void printTelemetry() {
   if (!serialCanWrite(200)) return;
-  Serial.printf("%s%s T%3.0f%% | R %+5.1f/%+5.1f P %+5.1f/%+5.1f Y %+6.1f/%+6.1f dps | M %4u %4u %4u %4u%s | %.2fV\n",
-                modeName(fl.activeMode), fl.failsafe ? "(FS)" : "", fl.stick[3] * 100.0f, imu.roll, fl.rateSp[0],
+  Serial.printf("%s%s%s T%3.0f%% | R %+5.1f/%+5.1f P %+5.1f/%+5.1f Y %+6.1f/%+6.1f dps | M %4u %4u %4u %4u%s | %.2fV\n",
+                modeName(fl.activeMode), fl.failsafe ? "(FS)" : "", fl.airborne ? "" : " GND", fl.stick[3] * 100.0f, imu.roll, fl.rateSp[0],
                 imu.pitch, fl.rateSp[1], imu.gyroF[2], fl.rateSp[2], (unsigned)escs.pulseUs(0),
                 (unsigned)escs.pulseUs(1), (unsigned)escs.pulseUs(2), (unsigned)escs.pulseUs(3),
                 fl.mixSaturated ? " SAT" : "", batt.volts);
